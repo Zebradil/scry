@@ -54,11 +54,12 @@ fn pname<'a>(text: &'a str, reference: &StoreRef) -> &'a str {
 
 /// Names the changes from comparing one reference pair. `name` is the store name
 /// (`store::name::store_path_name`) of the new side's reference, or of the old side's when the
-/// reference only exists there. `changes` come from comparing the two
-/// references as trees: a regular file is the tree's root (path `""`); for `bin/` (`bin`
-/// true) the paths are relative to `bin/`, and binaries are dropped. With a referrer the
-/// result is `referrer → name[/bin/script]`: the referrer's path, and its `via` plus this
-/// item. Without one (a small rebuild nothing points at) the path is `name/bin/script`.
+/// reference only exists there. `changes` come from comparing the two references as trees: a
+/// regular file is the tree's root (path `""`); for `bin/` (`bin` true) the paths are relative
+/// to `bin/`. Binaries are dropped from `bin/` results and from unreferenced small rebuilds.
+/// With a referrer the result is `referrer → name[/bin/script]`: the referrer's path, and its
+/// `via` plus this item. Without one (a small rebuild nothing points at) the path is `name` or
+/// `name/bin/script`.
 pub fn label(
     changes: Vec<FileChange>,
     referrer: Option<&FileChange>,
@@ -67,7 +68,7 @@ pub fn label(
 ) -> Vec<FileChange> {
     changes
         .into_iter()
-        .filter(|c| !(bin && c.binary))
+        .filter(|c| !((bin || referrer.is_none()) && c.binary))
         .map(|mut c| {
             let item = if bin {
                 format!("{name}/bin/{}", c.path)
@@ -212,5 +213,26 @@ mod tests {
         assert_eq!(small_rebuild[0].path, "app-start/bin/app-start");
         assert!(small_rebuild[0].via.is_empty());
         assert_eq!(display_path(&small_rebuild[0]), "app-start/bin/app-start");
+
+        // Regular-file small rebuild: text is named directly; binary is dropped.
+        let mut binary_file = modified("", "x\n", "y\n");
+        binary_file.binary = true;
+        let small_file = label(
+            vec![modified("", "x\n", "y\n"), binary_file.clone()],
+            None,
+            "mirror.init.gradle",
+            false,
+        );
+        assert_eq!(small_file.len(), 1);
+        assert_eq!(small_file[0].path, "mirror.init.gradle");
+        assert!(small_file[0].via.is_empty());
+
+        // A binary regular file reached through a referrer is still kept.
+        let ref_binary = label(vec![binary_file], Some(&referrer), "blob.bin", false);
+        assert_eq!(ref_binary.len(), 1);
+        assert_eq!(
+            display_path(&ref_binary[0]),
+            "etc/systemd/system/app.service → blob.bin"
+        );
     }
 }

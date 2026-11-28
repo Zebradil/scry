@@ -27,6 +27,8 @@ pub(crate) struct Sides<'a> {
     pub new: usize,
     pub old_sizes: &'a BTreeMap<String, u64>,
     pub new_sizes: &'a BTreeMap<String, u64>,
+    pub old_tree: &'a Tree,
+    pub new_tree: &'a Tree,
     /// Both toplevels and their specialisations: never followed, the comparison already
     /// covers what they hold.
     pub toplevels: &'a [&'a str],
@@ -39,16 +41,18 @@ struct Job {
     referrer: Option<FileChange>,
     old: String,
     new: String,
-    /// A small rebuild nothing points at: only its `bin/` counts.
-    small_rebuild: bool,
+    /// When this job comes from an unreferenced small rebuild (or is followed from one),
+    /// that small rebuild's `(old, new)` store path pair. Results carrying an origin that a
+    /// later depth reaches from the main followed trees are dropped so the change shows only
+    /// under its referrer.
+    origin: Option<(String, String)>,
     /// The pairs from the first referrer down to this one, so a chain never loops.
     chain: Vec<(String, String)>,
 }
 
 impl Job {
-    /// A small rebuild compares only `bin/`, a reference may compare a file: two results.
-    fn key(&self) -> (String, String, bool) {
-        (self.old.clone(), self.new.clone(), self.small_rebuild)
+    fn key(&self) -> (String, String) {
+        (self.old.clone(), self.new.clone())
     }
 }
 
@@ -59,8 +63,6 @@ pub enum Take {
     Whole,
     /// Only what is not a directory: a large pair is compared only as files.
     File,
-    /// Only a directory's `bin/`: a small rebuild.
-    Bin,
 }
 
 impl Take {
@@ -68,11 +70,10 @@ impl Take {
         match self {
             Take::Whole => 'w',
             Take::File => 'f',
-            Take::Bin => 'b',
         }
     }
 
-    /// Two requests for one root: `Whole` covers any two different ones.
+    /// Two requests for one root: `Whole` covers `File`.
     fn merge(self, other: Take) -> Take {
         if self == other { self } else { Take::Whole }
     }
@@ -86,6 +87,16 @@ struct Compared {
     bin: bool,
 }
 
+/// Absolute paths of regular files already compared in a followed tree.
+fn tree_file_paths(tree: &Tree) -> HashSet<&str> {
+    tree.values()
+        .filter_map(|entry| match entry {
+            Entry::File { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The followed results of `changes` and `small_rebuilds`, named and chained, unsorted.
 pub(crate) async fn follow(
     exec: &dyn Exec,
@@ -95,22 +106,31 @@ pub(crate) async fn follow(
     changes: &[FileChange],
     small_rebuilds: &[SmallRebuild],
 ) -> Result<Vec<FileChange>> {
-    let mut jobs = referenced(changes, &[], &sides);
+    let mut jobs = referenced(changes, &[], None, &sides);
     let pointed_at: HashSet<(String, String)> = jobs
         .iter()
         .map(|j| (j.old.clone(), j.new.clone()))
         .collect();
+    let in_old_tree = tree_file_paths(sides.old_tree);
+    let in_new_tree = tree_file_paths(sides.new_tree);
     jobs.extend(
         small_rebuilds
             .iter()
-            .filter(|s| !pointed_at.contains(&(s.old.clone(), s.new.clone())))
-            .map(|s| Job {
-                referrer: None,
-                old: s.old.clone(),
-                new: s.new.clone(),
-                small_rebuild: true,
-                // A script naming its own package must not lead back to it.
-                chain: vec![(s.old.clone(), s.new.clone())],
+            .filter(|s| {
+                !pointed_at.contains(&(s.old.clone(), s.new.clone()))
+                    && !(in_old_tree.contains(s.old.as_str())
+                        && in_new_tree.contains(s.new.as_str()))
+            })
+            .map(|s| {
+                let pair = (s.old.clone(), s.new.clone());
+                Job {
+                    referrer: None,
+                    old: s.old.clone(),
+                    new: s.new.clone(),
+                    origin: Some(pair.clone()),
+                    // A script naming its own package must not lead back to it.
+                    chain: vec![pair],
+                }
             }),
     );
     let small = |path: &str, sizes: &BTreeMap<String, u64>| {
@@ -120,8 +140,9 @@ pub(crate) async fn follow(
                 .is_some_and(|&s| s <= SMALL_REBUILD_MAX_BYTES)
     };
     let absent = Tree::new();
-    let mut compared: HashMap<(String, String, bool), Option<Compared>> = HashMap::new();
-    let mut results = Vec::new();
+    let mut compared: HashMap<(String, String), Option<Compared>> = HashMap::new();
+    let mut from_tree: HashSet<(String, String)> = HashSet::new();
+    let mut results: Vec<(Option<(String, String)>, FileChange)> = Vec::new();
     for _ in 0..DEPTH {
         // Roots of pairs not compared yet, per host.
         let mut wanted: Vec<BTreeMap<String, Take>> = vec![BTreeMap::new(); hosts.len()];
@@ -129,9 +150,7 @@ pub(crate) async fn follow(
             if compared.contains_key(&job.key()) {
                 continue;
             }
-            let take = if job.small_rebuild {
-                Take::Bin
-            } else if small(&job.old, sides.old_sizes) && small(&job.new, sides.new_sizes) {
+            let take = if small(&job.old, sides.old_sizes) && small(&job.new, sides.new_sizes) {
                 Take::Whole
             } else {
                 Take::File
@@ -178,23 +197,38 @@ pub(crate) async fn follow(
             let Some(result) = &compared[&key] else {
                 continue;
             };
+            if job.origin.is_none() {
+                from_tree.insert(key);
+            }
             let named = name(result, job.referrer.as_ref());
-            next.extend(referenced(&named, &job.chain, &sides));
-            results.extend(named);
+            next.extend(referenced(&named, &job.chain, job.origin.as_ref(), &sides));
+            results.extend(named.into_iter().map(|change| (job.origin.clone(), change)));
         }
         jobs = next;
         if jobs.is_empty() {
             break;
         }
     }
-    Ok(results)
+    Ok(results
+        .into_iter()
+        .filter_map(|(origin, change)| {
+            origin
+                .is_none_or(|pair| !from_tree.contains(&pair))
+                .then_some(change)
+        })
+        .collect())
 }
 
 /// Pairs from every text file, with the file as referrer (spec 7.4), except pairs already on
 /// the referrer's `chain` and references to a toplevel: the paired references of a modified
 /// file, and every other reference on an added line that the old closure lacks, or on a
 /// removed line that the new closure lacks, paired with `""`.
-fn referenced(changes: &[FileChange], chain: &[(String, String)], sides: &Sides<'_>) -> Vec<Job> {
+fn referenced(
+    changes: &[FileChange],
+    chain: &[(String, String)],
+    origin: Option<&(String, String)>,
+    sides: &Sides<'_>,
+) -> Vec<Job> {
     changes
         .iter()
         .flat_map(|change| {
@@ -228,15 +262,14 @@ fn referenced(changes: &[FileChange], chain: &[(String, String)], sides: &Sides<
                     chain: chain.iter().cloned().chain([pair.clone()]).collect(),
                     old: pair.0,
                     new: pair.1,
-                    small_rebuild: false,
+                    origin: origin.cloned(),
                 })
         })
         .collect()
 }
 
-/// As files when both are regular files, as `bin/` when both are small directories; a small
-/// rebuild by its `bin/` only. An absent side (`""`) matches either. `None` when the pair is
-/// neither.
+/// As files when both are regular files, as `bin/` when both are small directories. An absent
+/// side (`""`) matches either. `None` when the pair is neither.
 fn compare_pair(
     job: &Job,
     (old, new): (&Tree, &Tree),
@@ -245,25 +278,21 @@ fn compare_pair(
     sides: &Sides<'_>,
     max_file_size: u64,
 ) -> Option<Compared> {
-    let (old, new, bin) = if job.small_rebuild {
+    let root_is = |root: &str, tree: &Tree, dir: bool| {
+        root.is_empty()
+            || match tree.get("") {
+                Some(Entry::File { .. }) => !dir,
+                Some(Entry::Directory) => dir,
+                _ => false,
+            }
+    };
+    let both = |dir| root_is(&job.old, old, dir) && root_is(&job.new, new, dir);
+    let (old, new, bin) = if both(false) {
+        (old.clone(), new.clone(), false)
+    } else if both(true) && both_small {
         (below(old, "bin"), below(new, "bin"), true)
     } else {
-        let root_is = |root: &str, tree: &Tree, dir: bool| {
-            root.is_empty()
-                || match tree.get("") {
-                    Some(Entry::File { .. }) => !dir,
-                    Some(Entry::Directory) => dir,
-                    _ => false,
-                }
-        };
-        let both = |dir| root_is(&job.old, old, dir) && root_is(&job.new, new, dir);
-        if both(false) {
-            (old.clone(), new.clone(), false)
-        } else if both(true) && both_small {
-            (below(old, "bin"), below(new, "bin"), true)
-        } else {
-            return None;
-        }
+        return None;
     };
     let changes = compare::compare(
         &old,
@@ -281,7 +310,7 @@ fn compare_pair(
     })
 }
 
-/// `referrer → name…`, or `name/bin/script` without a referrer. A file only on the old side
+/// `referrer → name…`, or `name[/bin/script]` without a referrer. A file only on the old side
 /// carries the old store name (spec 7.4).
 fn name(compared: &Compared, referrer: Option<&FileChange>) -> Vec<FileChange> {
     let (removed, kept): (Vec<_>, Vec<_>) = compared

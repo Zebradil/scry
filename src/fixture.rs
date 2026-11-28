@@ -379,7 +379,7 @@ impl Host {
                 }
                 out.extend(format!("{root}\n").bytes());
                 roots.push(format!("{root}/bin"));
-            } else if !take.starts_with('b') {
+            } else {
                 roots.push(root.to_owned());
             }
         }
@@ -997,9 +997,9 @@ mod tests {
             (r("etc/etc"), Take::Whole),
             (r("pkg"), Take::File),
             (r("small"), Take::Whole),
-            (r("top"), Take::Bin),
+            (r("top"), Take::Whole),
             (r("top/kernel-params"), Take::File),
-            (r("top/nixos-version"), Take::Bin),
+            (r("top/nixos-version"), Take::Whole),
         ]);
         let command = references::command(&roots, true, 10);
         let (a, b) = (real(&command), fake(&command));
@@ -1011,10 +1011,18 @@ mod tests {
         let (a, b) = (split(&a), split(&b));
         assert_eq!(a, b);
         // Of the directories only `small/bin/run`: `pkg` is taken as a file, `top` has no
-        // `bin/`, and the backslash name stays out; then the file `kernel-params`.
+        // `bin/`, and the backslash name stays out; then the regular files `kernel-params` and
+        // `nixos-version`.
         let mut archived: Vec<&String> = a.1.keys().collect();
         archived.sort();
-        assert_eq!(archived, [&r("small/bin/run"), &r("top/kernel-params")]);
+        assert_eq!(
+            archived,
+            [
+                &r("small/bin/run"),
+                &r("top/kernel-params"),
+                &r("top/nixos-version"),
+            ]
+        );
         assert!(a.0.contains(&(r("small"), "Directory".to_owned())));
     }
 }

@@ -83,9 +83,8 @@ pub enum BuildStep {
 /// - `list`: [`crate::tree::LISTING`] on the roots on stdin.
 /// - `refs`: lines `<mode> <path>`. A directory stands for its `bin/`, the only part a followed
 ///   reference or small rebuild compares: `w` takes a directory's `bin/` or anything else
-///   whole, `f` only what is not a directory, `b` only a directory's `bin/`. Prints each such
-///   directory, lists the roots, then archives their regular files of at most `limit - 1` bytes,
-///   all in one round trip.
+///   whole, `f` only what is not a directory. Prints each such directory, lists the roots, then
+///   archives their regular files of at most `limit - 1` bytes, all in one round trip.
 /// - `content`: archives the files on stdin.
 ///
 /// The listing's and `nix`'s stderr are captured and reported on stdout as
@@ -169,8 +168,6 @@ refs() {
       case $line in f*) continue;; esac
       printf "%s$nl" "$r"
       r=$r/bin
-    else
-      case $line in b*) continue;; esac
     fi
     roots=$roots$r$nl
   done
@@ -457,6 +454,8 @@ async fn compare(exec: &dyn Exec, job: &Job, known: &Mutex<Known>) -> Result<Sta
             new: group(Which::New),
             old_sizes: sizes[0],
             new_sizes: sizes[1],
+            old_tree: &old_tree,
+            new_tree: &new_tree,
             toplevels: &toplevels,
             masks: &masks,
         },

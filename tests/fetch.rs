@@ -99,10 +99,11 @@ async fn nixos_bump_on_two_machines() {
     let (fleet, job) = two_machines();
     let configuration = run(&fleet, &job).await;
     insta::assert_json_snapshot!(configuration);
-    // probe (with the first level) + 3 link levels + content + 2 reference levels: exactly the
-    // budget of 2 + link depth 3 + reference depth 2.
-    assert_eq!(fleet.round_trips(&web_a()), 7);
-    assert_eq!(fleet.round_trips(&Machine::Local), 7);
+    // probe (with the first level) + 3 link levels + content + 1 reference level: `app.json`
+    // is a small rebuild, so depth 1 fetches it once and depth 2 reuses it without a round trip.
+    // Within the budget of 2 + link depth 3 + reference depth 2 = 7.
+    assert_eq!(fleet.round_trips(&web_a()), 6);
+    assert_eq!(fleet.round_trips(&Machine::Local), 6);
 }
 
 #[tokio::test]
@@ -119,7 +120,7 @@ async fn both_sides_on_one_machine_share_round_trips() {
         },
     };
     let one = run(&fleet, &job(path(&old), path(&new))).await;
-    assert_eq!(fleet.round_trips(&web_a()), 7);
+    assert_eq!(fleet.round_trips(&web_a()), 6);
 
     let (fleet, job) = two_machines();
     let two = run(&fleet, &job).await;
@@ -163,6 +164,135 @@ async fn churn_references_and_small_rebuilds() {
             "Modified Real user-environment/bin/tool",
         ]
     );
+}
+
+/// Small rebuilds that are standalone regular files (such as `pkgs.writeText` inside an
+/// unfollowed guest closure) are diffed by content: real text changes show under their store
+/// name, hash-only ones classify as churn, binary ones are dropped, files already in a
+/// followed tree or reached from one at depth 2 are not duplicated, and depth-2 references
+/// outside small rebuilds still trigger a second reference round trip.
+#[tokio::test]
+async fn small_rebuild_regular_files() {
+    let mut host = Host::new();
+    let mut generation = |old: bool| {
+        let s = if old { "o" } else { "n" };
+        let pick = |o: &'static str, n: &'static str| if old { o } else { n };
+
+        let bash = sp(s, "bash-5.2p37");
+        host.file(&format!("{bash}/bin/bash"), b"\x7fELF\0bash".to_vec())
+            .nar_size(&bash, 2 << 20);
+
+        // Standalone text file (e.g. inside an unfollowed Firecracker guest closure).
+        let gradle = sp(s, "mirror.init.gradle");
+        host.file(
+            &gradle,
+            pick("def mirrors = [a: 1]\n", "def mirrors = [b: 2]\n"),
+        );
+        // Standalone hash-only text file: collapses into hash-only churn.
+        let hash_only = sp(s, "mirror-hash.conf");
+        host.file(&hash_only, format!("bash={bash}\n"));
+        // Standalone binary file: dropped from Files.
+        let blob = sp(s, "small.dtb");
+        host.file(&blob, pick("\0old", "\0new"));
+
+        // Standalone file already dereferenced under `etc/`: must appear only as `etc/linked.conf`.
+        let etc_linked = sp(s, "etc-linked.conf");
+        host.file(&etc_linked, pick("v=1\n", "v=2\n"));
+
+        // Standalone file reached at depth 2 from `etc/`, itself referencing `inner.conf`:
+        // must appear only under `etc/svc.service → svc-start/bin/svc-start → deep.conf`
+        // without an unreferenced `deep.conf` or `deep.conf → inner.conf`.
+        let inner = sp(s, "inner.conf");
+        host.file(&inner, pick("inner=1\n", "inner=2\n"));
+        let deep = sp(s, "deep.conf");
+        host.file(
+            &deep,
+            format!("include={inner}\nvalue={}\n", pick("1", "2")),
+        );
+
+        // An unreferenced standalone file referencing a newly added file (depth 2 off a small rebuild).
+        let wrapper = sp(s, "wrapper.sh");
+        let wrapper_line = if old {
+            "run old\n".to_owned()
+        } else {
+            let extra = sp("n", "wrapper.conf");
+            host.file(&extra, "mode=fast\n");
+            format!("run {extra}\n")
+        };
+        host.file(&wrapper, wrapper_line);
+
+        // Depth-1 script referencing both `deep.conf` (small rebuild) and an added file
+        // `deep-added.conf` (not a small rebuild, requiring a depth-2 round trip).
+        let svc_start = sp(s, "svc-start");
+        let added_line = if old {
+            String::new()
+        } else {
+            let deep_added = sp("n", "deep-added.conf");
+            host.file(&deep_added, "extra=true\n");
+            format!("extra={deep_added}\n")
+        };
+        host.file(
+            &format!("{svc_start}/bin/svc-start"),
+            format!("cfg={deep}\n{added_line}run {}\n", pick("1", "2")),
+        );
+
+        let etc = sp(s, "etc");
+        host.link(&format!("{etc}/etc/linked.conf"), &etc_linked)
+            .file(
+                &format!("{etc}/etc/svc.service"),
+                format!("ExecStart={svc_start}/bin/svc-start\n"),
+            );
+
+        // An unfollowed directory (no `bin/`) pulling the standalone files into the closure.
+        let guest = sp(s, "firecracker-job");
+        host.file(
+            &format!("{guest}/kernel-opts"),
+            format!("{gradle} {hash_only} {blob} {wrapper}\n"),
+        );
+
+        let t = sp(s, "nixos-system-box-26.05");
+        host.file(&format!("{t}/nixos-version"), "26.05\n")
+            .link(&format!("{t}/etc"), &format!("{etc}/etc"))
+            .link(&format!("{t}/guest"), &guest);
+        t
+    };
+
+    let old = generation(true);
+    let new = generation(false);
+    let fleet = Arc::new(Fleet::new().host(Machine::Local, host));
+    let configuration = run(
+        &fleet,
+        &job(built(Machine::Local, &old), built(Machine::Local, &new)),
+    )
+    .await;
+
+    // probe + 2 link levels (`etc`, `etc-linked.conf`) + content + 2 reference levels = 6.
+    assert_eq!(fleet.round_trips(&Machine::Local), 6);
+    assert_eq!(
+        changes(&configuration),
+        [
+            "Modified Real etc/linked.conf",
+            "Modified HashOnly etc/svc.service",
+            "Modified Real etc/svc.service → svc-start/bin/svc-start",
+            "Added Real etc/svc.service → svc-start/bin/svc-start → deep-added.conf",
+            "Modified Real etc/svc.service → svc-start/bin/svc-start → deep.conf",
+            "Modified Real inner.conf",
+            "Modified HashOnly mirror-hash.conf",
+            "Modified Real mirror.init.gradle",
+            "Modified Real wrapper.sh",
+            "Added Real wrapper.sh → wrapper.conf",
+        ]
+    );
+    let Status::Done(sections) = &configuration.status else {
+        panic!();
+    };
+    let gradle = sections
+        .files
+        .changes
+        .iter()
+        .find(|c| c.path == "mirror.init.gradle" && c.via.is_empty())
+        .expect("mirror.init.gradle diff present");
+    assert!(gradle.content_fetched && !gradle.binary && !gradle.hunks.is_empty());
 }
 
 #[tokio::test]

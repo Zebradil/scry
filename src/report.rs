@@ -196,7 +196,7 @@ pub struct Files {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChange {
     /// Relative to the toplevel, as in `etc/nix/nix.conf`. For a followed reference, the
-    /// referrer's path; for a small rebuild without a referrer, `name/bin/script`.
+    /// referrer's path; for a small rebuild without a referrer, `name` or `name/bin/script`.
     pub path: String,
     /// The followed chain after `path`, as in `["app-start/bin/app-start"]`; empty otherwise.
     pub via: Vec<String>,
