@@ -19,7 +19,8 @@ pub struct Comparison {
 }
 
 /// A rebuilt (or resized) package with exactly one path per side, each at most
-/// [`SMALL_REBUILD_MAX_BYTES`] `narSize`: its `bin/` is compared by content (spec 7.4).
+/// [`SMALL_REBUILD_MAX_BYTES`] `narSize`: compared as a file when both are regular files, or
+/// by its `bin/` when both are directories (spec 7.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmallRebuild {
     pub pname: String,

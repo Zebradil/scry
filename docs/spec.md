@@ -542,7 +542,7 @@ toplevel's regular files under their own names.
   `[M] path  (content not fetched, <old size> -> <new size>)`.
 - Added and removed text files show their whole content as one hunk.
 - Order: by displayed path in byte order. Followed references (7.4) come right after their referrer.
-  Small rebuilds without a referrer sort by their own `name/bin/script` path.
+  Small rebuilds without a referrer sort by their own `name` or `name/bin/script` path.
 - Line diffs are unified, with 3 lines of context, computed locally. Hunk headers are shown dimmed as
   `@@ -a,b +c,d @@`.
 
@@ -623,9 +623,12 @@ So a config file referenced only from a unit or a plist still shows:
   as added; likewise a reference on a removed line whose path is not in the new closure shows as
   removed. A new unit's config file thus shows with the unit. Compared and named as followed
   references: a regular file as a file, a directory of at most 1 MiB `narSize` as its `bin/`.
-- **Small rebuilds**: every rebuilt package whose paths are each at most 1 MiB `narSize` on both sides,
-  with exactly one path per side, gets its `bin/` compared the same way. It is named `name/bin/script`,
-  or `referrer → …` when a modified file also points at it. These results count as depth 1.
+- **Small rebuilds**: every rebuilt or resized package whose paths are each at most 1 MiB `narSize`
+  on both sides, with exactly one path per side, is compared the same way: as a file when both are
+  regular files (excluding paths already compared in a followed tree), or as its `bin/` when both
+  are directories. Binaries are dropped. It is named `name` or `name/bin/script`, or
+  `referrer → …` when a modified file in a followed tree reaches it within the reference depth.
+  These results count as depth 1.
 - **Depth**: references found in followed results are followed again, up to depth 2 in total. Each depth
   level is one round trip (section 6.2 step 4). Chains read `a → b → c`.
 

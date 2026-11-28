@@ -35,8 +35,9 @@ Terms as used in the spec, code, issues and docs. Prefer these over synonyms.
   summary line.
 - **Resized**: same pname and same version set, different store paths, different size.
   Listed instead of collapsed.
-- **Small rebuild**: a rebuilt or resized package with exactly one path per side, each at most 1 MiB: a script
-  rather than a package, so its `bin/` is compared by content.
+- **Small rebuild**: a rebuilt or resized package with exactly one path per side, each at most 1 MiB:
+  a script or standalone config file rather than a package, so a regular file is compared whole and a
+  directory's `bin/` is compared by content.
 - **Followed tree**: a directory under the toplevel whose files are compared by content, store symlinks
   dereferenced. An allow-list per closure kind.
 - **File change**: a difference in one path of a followed tree, a toplevel regular file, or a followed
