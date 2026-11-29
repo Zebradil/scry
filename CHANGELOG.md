@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/Zebradil/scry/compare/v0.7.0...v0.8.0) (2026-11-29)
+
+
+### Features
+
+* diff regular files in small rebuilds ([#65](https://github.com/Zebradil/scry/issues/65)) ([b04acac](https://github.com/Zebradil/scry/commit/b04acac24b44800853025700260e59eb58d696f9))
+
 ## [0.7.0](https://github.com/Zebradil/scry/compare/v0.6.0...v0.7.0) (2026-11-26)
 
 
