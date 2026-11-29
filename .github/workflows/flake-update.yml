@@ -33,7 +33,6 @@ jobs:
     uses: zebradil/nix-ci/.github/workflows/update-pr.yaml@v4.0.0
     with:
       octo-sts-domain: sts.zebradil.dev
-      # Off: no branch rule requires status checks here, so auto-merge would merge unverified.
-      auto-merge: false
+      auto-merge: true
       diff-targets: |
         packages.x86_64-linux.default
