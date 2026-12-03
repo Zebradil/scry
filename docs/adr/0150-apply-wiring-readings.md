@@ -15,21 +15,29 @@ Spec 15.1, 15.2 and 15.10 leave some cases of how `--apply` runs open. These rea
 
 ## Policy
 
-- **When**: right after the inventory listing (colmena's step 1, the flake's configuration
-  listing), before the selection is evaluated and built. 15.2 puts it beside the inventory and
-  before the build; reading it before the evaluations also fails an invalid policy fast. The hook
-  build follows the read at once (ADR 0090). One line announces both: `scry: reading the rollout
-  policy and building its hooks`.
-- **Which flake for colmena**: the directory of the `flake.nix` that colmena's own upward search
-  finds from the working directory (the search `check_lock` runs). A `hive.nix` found first is a
+- **When**: right after the selection (colmena's step 1 or the flake's listing, then `--on`),
+  before the selection is evaluated and built. 15.2 puts it beside the inventory and before the
+  build; after the selection, a pattern that matches nothing stays a usage error (exit 2) however
+  the policy fares, and before the evaluations an invalid policy fails fast. Names are still
+  every configuration of the source. The hook build follows the read at once (ADR 0090). One line
+  announces both: `scry: reading the rollout policy and building its hooks`.
+- **Which flake for colmena**: the directory `check_lock` found the hive's `flake.nix` in and
+  checked, colmena's own upward search from the working directory. A `hive.nix` found first is a
   hive without `flake.nix`: the default policy, without a `nix eval`.
+- **One name, two sets**: `scry flake --apply` refuses, as a usage error, a selection with one
+  name in two sets (`nixosConfigurations.web-a` and `homeConfigurations.web-a`). Prepare, the
+  approval list and execution key hosts by name, and keying them by set too would reach every
+  apply module. Since `--on` and `REF#name` match names, such a configuration cannot be applied
+  until one of the two is renamed.
 
 ## Prepare
 
 - **In the review's task**: each configuration's task fetches it, sends it to the viewer, then
   prepares it and sends the impact, so a prepare result always follows its review. Fetch and
   prepare each have their own `--jobs` semaphore: a long `nix copy` holds no review back, and
-  each phase stays within `--jobs` as 15.1 says.
+  each phase stays within `--jobs` as 15.1 says. An impact decided without a step (`offline`,
+  `prepare failed` after the review, `apply unsupported`) takes no prepare permit, so it never
+  waits behind another host's copy.
 - **Failed and unfetched configurations** (an evaluation error) go through prepare as well; its
   starting point turns the error into `offline` or `prepare failed` without a command, so the
   viewer never waits on `preparing…`.
@@ -49,7 +57,7 @@ Spec 15.1, 15.2 and 15.10 leave some cases of how `--apply` runs open. These rea
 - **Signals are a channel** (`run::run`'s `interrupts`): one task holds the three listeners for
   the whole run, so no signal falls between two listeners, and execution gets the same receiver.
   A signal between the viewer's return and execution's start waits in the channel and counts as
-  execution's first Ctrl-C.
+  execution's first Ctrl-C: no run-level `pre` hook and no host starts, the `post` hooks run.
 
 ## Test seams
 

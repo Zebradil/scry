@@ -64,8 +64,8 @@ cli::Cli
 With `--apply` (spec 15) the run continues after the review:
 
 ```text
-run::main ─ apply::policy                         after the inventory listing, before evaluation;
-  │                                               hooks built right after the read
+run::main ─ apply::policy                         after the selection, before evaluation; hooks
+  │                                               built right after the read
   ├─ per configuration whose review is done, ≤ --jobs (its own semaphore, in the review's task):
   │    apply::prepare (nix copy, sudo dry-activate + boot facts, check hooks via apply::hook)
   │    apply::{dry_activate, impact} → apply::types::Impact ─► tui::approve (beside the report)
@@ -127,11 +127,12 @@ through `run::Env::viewer`. Text and JSON wait for the full `Report`.
 
 With `--apply` the run opens `tui::approve` the same way (`run::Env::approver`), with a second
 channel of `(name, Impact)`: each configuration's task prepares it after its review, under a
-semaphore of its own, so a slow copy holds no review back, and sends its impact. A user quit
+semaphore of its own, so a slow copy holds no review back, and sends its impact; an impact
+decided without a step (offline, failed review) takes no permit. A user quit
 returns `chosen: None` and the run ends with exit 0; a signal or a failed task quits it as
-above. Once the viewer has returned with a choice, so the terminal is restored, the run executes
-in its own task: `apply::execute` and a loop that drains its events into the log
-(`run::Env::log`, `apply::progress` on stderr), joined; further signals go to the executor.
+above. Once the viewer has returned with a choice, so the terminal is restored, the run's own
+task joins `apply::execute` with a loop that drains its events into the log (`run::Env::log`,
+`apply::progress` on stderr); further signals go to the executor.
 
 ## Errors
 

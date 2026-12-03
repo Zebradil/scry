@@ -21,7 +21,7 @@ Options:
       --expand-churn            Show hash-only and version-only file groups expanded
       --word-highlight <STYLE>  How changed words stand out inside a changed line [default: dim] [possible values: dim, background, reverse, underline, bold]
       --exit-code               Exit like diff(1): 0 no changes, 1 changes, 2 trouble
-      --jobs <N>                Configurations fetched at once; with `--apply` also prepared at once, and hosts outside groups activated at once [default: 16]
+      --jobs <N>                Configurations fetched at once [default: 16]
       --eval-jobs <N>           Concurrent `nix eval` / `colmena eval` calls; one NixOS evaluation takes about one core and 1 GB. Defaults to the CPU count
       --timeout <SECONDS>       Seconds per configuration for fetching; builds and evaluations have no timeout [default: 60]
       --max-file-size <BYTES>   Files larger than this on either side are reported without content [default: 1048576]
