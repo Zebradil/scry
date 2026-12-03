@@ -434,6 +434,140 @@ async fn inspection_is_bounded_by_the_timeout() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_read_is_bounded_by_the_timeout() {
+    let machine = remote("deploy@web-b");
+    let no_changes = review("web-b", &machine, Status::NoChanges, &machine);
+    let fake = Fake::new().hang(|_, _| true);
+    assert_eq!(
+        run(&fake, &no_changes, &machine).await,
+        Impact::PrepareFailed("timeout after 60 s".to_owned())
+    );
+}
+
+/// Prepares a `done` review of `web-a` on this machine under `policy`, with nothing to do.
+async fn prepare_here(fake: Fake, policy: &Policy) -> Impact {
+    let fake = inspect(fake, Machine::Local, dry_ok(reads(&[])));
+    let review = review("web-a", &Machine::Local, done(), &Machine::Local);
+    let job = Job {
+        review: &review,
+        machine: &Machine::Local,
+        new_machine: &Machine::Local,
+        policy,
+        timeout: Duration::from_secs(60),
+    };
+    prepare(&fake, &job).await
+}
+
+fn check_policy(group: &[&str], host: &[&str]) -> Policy {
+    let hooks = |names: &[&str]| -> String {
+        let hooks: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#"{{ "exe": "/hooks/bin/{n}", "installables": [] }}"#))
+            .collect();
+        format!(r#"{{ "check": [ {} ] }}"#, hooks.join(", "))
+    };
+    serde_json::from_str(&format!(
+        r#"{{
+          "groups": {{ "web": {{ "members": [ "web-a" ], "hooks": {} }} }},
+          "hosts": {{ "web-a": {{ "hooks": {} }} }}
+        }}"#,
+        hooks(group),
+        hooks(host),
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn facts_follow_group_then_host_order() {
+    let fake = Fake::new().rule(|_, c| {
+        let name = c.program.strip_prefix("/hooks/bin/")?;
+        Some(ok(format!("{name} ok\n")))
+    });
+    let impact = prepare_here(fake, &check_policy(&["drain", "idle"], &["lag"])).await;
+    let Impact::Prepared(prepared) = impact else {
+        panic!("{impact:?}");
+    };
+    let facts: Vec<(&str, &str)> = prepared
+        .facts
+        .iter()
+        .map(|f| (f.hook.as_str(), f.text.as_str()))
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            ("drain", "drain ok"),
+            ("idle", "idle ok"),
+            ("lag", "lag ok")
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_hooks_take_the_host_timeout_over_group_over_run_level() {
+    // Run level, group, host: the timeout set there, 0 for none; then the one that applies.
+    for ([run_level, group, host], seconds) in [
+        ([60, 50, 20], 20),
+        ([60, 50, 0], 50),
+        ([60, 0, 0], 60),
+        ([0, 0, 0], 1800),
+    ] {
+        let set = |seconds: u64| (seconds > 0).then_some(seconds);
+        let mut policy = check_policy(&["idle"], &[]);
+        policy.timeouts.hook = set(run_level);
+        policy.groups.get_mut("web").unwrap().timeouts.hook = set(group);
+        policy.hosts.get_mut("web-a").unwrap().timeouts.hook = set(host);
+        let fake = Fake::new().hang(|_, c| c.program == "/hooks/bin/idle");
+        let started = tokio::time::Instant::now();
+        let impact = prepare_here(fake, &policy).await;
+        assert_eq!(
+            impact,
+            Impact::PrepareFailed(format!("`idle`: timeout after {seconds} s"))
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+    }
+}
+
+/// The review's own ssh failure, from the fetch through to prepare: offline, recognised by its
+/// wording alone.
+#[tokio::test]
+async fn a_review_that_lost_ssh_is_offline() {
+    use crate::fetch::{BuildStep, Toplevel, Wanted};
+    let machine = remote("root@web-c");
+    let fake = Fake::new().rule(|m, _| {
+        matches!(m, Machine::Remote(_)).then(|| {
+            exit(
+                255,
+                "ssh: connect to host web-c port 2222: Connection refused\n",
+            )
+        })
+    });
+    let job = crate::fetch::Job {
+        name: "web-c".to_owned(),
+        source: Source::Colmena,
+        old: Wanted {
+            machine: machine.clone(),
+            toplevel: Toplevel::Current(ClosureKind::Nixos),
+        },
+        new: Wanted {
+            machine: machine.clone(),
+            toplevel: Toplevel::Path {
+                path: NEW.to_owned(),
+                build: Some(BuildStep::Ran),
+            },
+        },
+        max_file_size: 4096,
+        timeout: Duration::from_secs(60),
+    };
+    let review = crate::fetch::configuration(&fake, &job).await;
+    assert_eq!(
+        run(&fake, &review, &machine).await,
+        Impact::Offline(
+            "ssh root@web-c: connect to host web-c port 2222: Connection refused".to_owned()
+        )
+    );
+}
+
 /// This machine runs root steps through the same wrapper and needs no copy; neither does a
 /// target that built its own new side. A local host never offers `reboot`.
 #[tokio::test]
