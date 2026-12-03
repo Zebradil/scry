@@ -255,7 +255,7 @@ impl Schedule {
     }
 
     /// The order preview (spec 15.7): lanes are connected parts of the start graph, ordered by
-    /// their first host's name; layers are its topological levels. A layer holds the groups by
+    /// the name of the first host they show; layers are its topological levels. A layer holds the groups by
     /// name, then the hosts in no group; a group split by an outside `after` edge shows once per
     /// level its members reach.
     pub fn preview(&self) -> Preview {
@@ -286,7 +286,7 @@ impl Schedule {
             lanes.push(lane);
         }
 
-        let lanes = lanes
+        let mut lanes: Vec<Lane> = lanes
             .into_iter()
             .map(|lane| {
                 let mut levels: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -300,6 +300,7 @@ impl Schedule {
                 Lane { layers }
             })
             .collect();
+        lanes.sort_by(|a, b| first_host(a).cmp(first_host(b)));
         Preview { lanes }
     }
 
@@ -337,6 +338,10 @@ impl Schedule {
         }
         stages
     }
+}
+
+fn first_host(lane: &Lane) -> &str {
+    &lane.layers[0][0].hosts[0]
 }
 
 #[cfg(test)]
@@ -521,6 +526,15 @@ mod tests {
             },
         ];
         assert_eq!(s.preview(), Preview { lanes });
+    }
+
+    #[test]
+    fn preview_orders_lanes_by_their_first_host() {
+        let p = policy(r#"{ "after": { "app-a": [ "z-db" ] } }"#);
+        let s = schedule(&p, &["app-a", "m-host", "z-db"], 4);
+        let preview = s.preview();
+        let first: Vec<&str> = preview.lanes.iter().map(first_host).collect();
+        assert_eq!(first, ["m-host", "z-db"]);
     }
 
     #[test]

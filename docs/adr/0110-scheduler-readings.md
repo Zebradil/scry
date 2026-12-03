@@ -37,7 +37,7 @@ the tests in `apply::schedule` pin them.
   outside edge between its members is one stage, as the example in 15.7 shows.
 - **A group split by an outside edge** (`after.web-a = [ node-a ]`, `after.node-b = [ web-a ]`, both
   nodes in one group) shows once per level its members reach: `node-a → web-a → node-b`.
-- **Order**: lanes by their first host's name; within a layer, groups by name, then one stage of the
+- **Order**: lanes by the name of the first host they show; within a layer, groups by name, then one stage of the
   hosts in no group, by name, with `--jobs` as its concurrency.
 
 ## Considered options
