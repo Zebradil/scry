@@ -15,6 +15,7 @@ use crate::render::view::{self, Span, Style};
 
 const HINTS: &str =
     "j/k move  enter fold  i inspect  / filter  w wrap  t tree  y/Y copy  tab  q quit";
+const APPLY_HINTS: &str = "space check  o action  a apply  ";
 const INSPECT_HINTS: &str = "j/k scroll  n/N next/prev change  s side by side  w wrap  esc back";
 
 pub fn draw(app: &App, frame: &mut Frame) {
@@ -40,15 +41,19 @@ pub fn draw(app: &App, frame: &mut Frame) {
     let inner = block.inner(areas.list);
     frame.render_widget(block, areas.list);
     let list = app.list();
-    let name_width = list.iter().map(|r| r.name.width()).max().unwrap_or(0);
+    let name_width = list
+        .iter()
+        .map(|r| r.checkbox.len() + r.name.width())
+        .max()
+        .unwrap_or(0);
     let lines: Vec<Line> = list
         .into_iter()
         .enumerate()
         .skip(app.list_top)
         .take(usize::from(inner.height))
         .map(|(i, row)| {
-            let pad = name_width - row.name.width();
-            let label = format!(" {:1} {}{:pad$}  ", row.index, row.name, "");
+            let pad = name_width - row.checkbox.len() - row.name.width();
+            let label = format!(" {:1} {}{}{:pad$}  ", row.index, row.checkbox, row.name, "");
             let mut spans = vec![
                 if i == app.selected {
                     mark(focused)
@@ -96,6 +101,13 @@ pub fn draw(app: &App, frame: &mut Frame) {
         let x = areas.bottom.x + u16::try_from(text.width()).unwrap_or(u16::MAX);
         frame.set_cursor_position((x.min(areas.bottom.right()), areas.bottom.y));
         Line::raw(text)
+    } else if let (None, Some(approval)) = (&app.notice, &app.approval) {
+        // The choice's summary stays in view; the key hints follow it as far as they fit.
+        let dim = ratatui_style(Style::DIM, color);
+        Line::from(vec![
+            ratatui::text::Span::raw(approval.summary() + "  "),
+            ratatui::text::Span::styled(APPLY_HINTS.to_owned() + HINTS, dim),
+        ])
     } else {
         hints(app, HINTS)
     };

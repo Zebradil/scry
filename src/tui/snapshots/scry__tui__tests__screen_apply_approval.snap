@@ -1,0 +1,20 @@
+---
+source: src/tui/tests.rs
+expression: "screen(&mut app, 120, 16)"
+---
+"┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ web-a ────────────────────────────────────────────────────┐"
+"┃        All        3 shared                              ┃│>web-a · nixos (root@web-a)                                │"
+"┃  1 [x] builder-a  config only                           ┃│   old /nix/store/11111111111111111111111111111111-nixos-sy│"
+"┃  2     db-a       offline                               ┃│   stem-web-a-25.05                                        │"
+"┃  3 [x] node-a     reboot          kernel, systemd       ┃│   new /nix/store/99999999999999999999999999999999-nixos-sy│"
+"┃  4 [x] node-b     reboot pending  kernel-params         ┃│   stem-web-a-25.11                                        │"
+"┃> 5 [x] web-a      restarts        4 units (sshd.service)┃│   system 25.11                                            │"
+"┃  6     web-b      unchanged                             ┃│ Activation  restarts                                      │"
+"┃  7 [x] web-c      config only                           ┃│   action      switch                                      │"
+"┃                                                         ┃│   stop        old.service                                 │"
+"┃                                                         ┃│   restart     sshd.service, app.service                   │"
+"┃                                                         ┃│   start       new.service                                 │"
+"┃                                                         ┃│   check-load  3 builds running                            │"
+"┃                                                         ┃│ Packages  1.2 GiB -> 1.2 GiB (+41.0 MiB)                  │"
+"┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└───────────────────────────────────────────────────────────┘"
+"apply 5 hosts (2 reboot): (node-a → node-b + builder-a) → web-a ‖ web-c  space check  o action  a apply  j/k move  enter"

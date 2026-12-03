@@ -2,6 +2,7 @@
 //! guard that restores the terminal. Native only; the browser build drives [`App`] itself.
 
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,7 +17,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use super::app::{App, KeyCode, KeyEvent};
-use super::{Finished, Options, draw};
+use super::approval::Approval;
+use super::{Approved, Finished, Options, draw};
+use crate::apply::types::{Impact, Policy};
 use crate::report::{Configuration, Report};
 
 /// Runs the viewer on the calling thread until the user quits or `quit` is set (a signal, or a
@@ -31,23 +34,73 @@ pub fn run(
     options: Options,
     quit: &AtomicBool,
 ) -> io::Result<Finished> {
+    let app = App::new(header.mode, names, options);
+    let app = drive(app, &mut events, None, quit)?;
+    Ok(finish(app, &mut events))
+}
+
+/// Apply mode's second input of [`approve`], beside the review's events (spec 15.7).
+pub struct Apply {
+    /// For the order preview.
+    pub policy: Policy,
+    /// `--jobs`, for the order preview.
+    pub jobs: NonZeroUsize,
+    /// Each selected configuration's prepare result, sent once when its prepare has ended.
+    pub impacts: UnboundedReceiver<(String, Impact)>,
+}
+
+/// [`run`] with the approval of spec 15.7: checkboxes, actions and the order preview. Returns
+/// the chosen hosts once the user confirms with `a` twice, which needs every configuration's
+/// prepare to have ended; `chosen` is `None` when the user quit or `quit` was set.
+pub fn approve(
+    header: Report,
+    names: Vec<String>,
+    mut events: UnboundedReceiver<Configuration>,
+    apply: Apply,
+    options: Options,
+    quit: &AtomicBool,
+) -> io::Result<Approved> {
+    let Apply {
+        policy,
+        jobs,
+        mut impacts,
+    } = apply;
     let mut app = App::new(header.mode, names, options);
+    app.approval = Some(Approval::new(policy, jobs));
+    let app = drive(app, &mut events, Some(&mut impacts), quit)?;
+    // A signal in the poll where the confirming `a` lands still quits.
+    let chosen = app
+        .approval
+        .as_ref()
+        .filter(|a| a.confirmed && !quit.load(Ordering::Relaxed))
+        .map(Approval::chosen);
+    Ok(Approved {
+        review: finish(app, &mut events),
+        chosen,
+    })
+}
+
+/// The event loop of [`run`] and [`approve`]: draws, feeds arrivals and keys to `app` until it
+/// or `quit` says to stop.
+fn drive(
+    mut app: App,
+    events: &mut UnboundedReceiver<Configuration>,
+    mut impacts: Option<&mut UnboundedReceiver<(String, Impact)>>,
+    quit: &AtomicBool,
+) -> io::Result<App> {
     let _guard = Guard::install(ratatui::restore);
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut connected = true;
+    let mut connected = (true, impacts.is_some());
     let mut dirty = true;
     while !app.quit && !quit.load(Ordering::Relaxed) {
-        while connected {
-            match events.try_recv() {
-                Ok(configuration) => {
-                    app.arrive(configuration);
-                    dirty = true;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => connected = false,
-            }
+        // Configurations first: a prepare result follows its configuration's review.
+        dirty |= drain(events, &mut connected.0, |c| app.arrive(c));
+        if let Some(impacts) = impacts.as_deref_mut() {
+            dirty |= drain(impacts, &mut connected.1, |(name, impact)| {
+                app.prepared(name, impact);
+            });
         }
         if dirty {
             let size = terminal.size()?;
@@ -58,7 +111,10 @@ pub fn run(
         if !term::poll(Duration::from_millis(100))? {
             continue;
         }
+        let armed = app.approval.as_ref().is_some_and(|a| a.armed.is_some());
         match term::read()? {
+            // A held `a` must not confirm what it armed.
+            Event::Key(event) if armed && event.kind == KeyEventKind::Repeat => continue,
             Event::Key(event) if event.kind != KeyEventKind::Release => app.key(key(event)),
             Event::Resize(..) => {}
             _ => continue,
@@ -71,7 +127,23 @@ pub fn run(
             out.flush()?;
         }
     }
-    Ok(finish(app, &mut events))
+    Ok(app)
+}
+
+/// Feeds what is queued on `rx` to `f`; whether anything was.
+fn drain<T>(rx: &mut UnboundedReceiver<T>, connected: &mut bool, mut f: impl FnMut(T)) -> bool {
+    let mut any = false;
+    while *connected {
+        match rx.try_recv() {
+            Ok(item) => {
+                f(item);
+                any = true;
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => *connected = false,
+        }
+    }
+    any
 }
 
 /// What arrived since the last poll is finished too.
