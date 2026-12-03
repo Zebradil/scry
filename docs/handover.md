@@ -27,7 +27,7 @@ spec is [`spec.md`](spec.md).
   use generic host names. The fleet's `scryRollout` is a PR in znix, left open for the user.
 - Wave 1 (2026-12-03): M13 and M14 reviewed (Claude and Gemini), fixed and merged into the
   integration branch; their worktrees are removed. znix PR #322 (`scryRollout`) is open for the
-  user. M11 (`.worktrees/wt-261203-184255-m11-policy`): both reviews done, fix round sent
+  user. M11 merged after its fix round
   (GC-root `path`-context hooks, `builtins.currentSystem` instead of `nix config show system`,
   non-string hooks, narrower missing-attribute match, offender paths for bad numbers, build
   stderr tail, tests). M12 (`.worktrees/wt-261203-184256-m12-prepare`): implemented; Claude
@@ -228,7 +228,7 @@ make it on `main`, between waves, and tell the running implementers.
   each hook string `s` into `{ exe = builtins.unsafeDiscardStringContext s; installables = …; }`,
   mapping `builtins.getContext s` per spec 15.5: `outputs` entries to `<drv>^<out>` each,
   `allOutputs` to `<drv>^*`, `path` entries to nothing. Test a `"${./x.sh}"` hook and a
-  multi-output one. Hook builds get an out-link in the run's temporary directory. `<system>` comes from `nix config show system`.
+  multi-output one. Hook builds get an out-link in the run's temporary directory. `<system>` comes from `builtins.currentSystem` (ADR 0090).
   A missing output is recognised by `does not provide attribute` on stderr (as the flake listing
   does, ADR 0051). Validation errors of 15.5 each name the offender; test every one. `Group`
   defaults `concurrency` to 1 through serde; a 0 must still be rejected. Start-graph cycles
