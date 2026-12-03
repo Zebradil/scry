@@ -103,10 +103,15 @@ pub async fn run(
     } else {
         &output.stderr
     };
+    let line = crate::fetch::first_line(&String::from_utf8_lossy(text));
     Err(ExecError::Failed {
         program: name.to_owned(),
         code: output.code,
-        line: crate::fetch::first_line(&String::from_utf8_lossy(text)),
+        line: if line.is_empty() {
+            "no output".to_owned()
+        } else {
+            line
+        },
     }
     .into())
 }
@@ -265,7 +270,8 @@ mod tests {
                 let mut output = exit(1, "");
                 output.stdout = b"3 builds running\n".to_vec();
                 output
-            });
+            })
+            .on(Machine::Local, "/hooks/bin/mute", &[], exit(1, "\n"));
         for (exe, error) in [
             (
                 "/hooks/bin/drain",
@@ -275,6 +281,7 @@ mod tests {
                 "/hooks/bin/idle",
                 "`idle` failed (exit 1): 3 builds running",
             ),
+            ("/hooks/bin/mute", "`mute` failed (exit 1): no output"),
         ] {
             let (tx, _) = tokio::sync::mpsc::unbounded_channel();
             let result = run(

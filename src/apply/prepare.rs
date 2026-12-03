@@ -52,9 +52,9 @@ pub fn as_root(command: Command) -> Command {
 
 /// The error of a root step that sudo refused because it would need a password.
 pub fn sudo_refused(machine: &Machine, output: &Output) -> Option<String> {
-    String::from_utf8_lossy(&output.stderr)
-        .contains("sudo: a password is required")
-        .then(|| format!("passwordless sudo required on {machine}"))
+    let refused = !output.success()
+        && String::from_utf8_lossy(&output.stderr).contains("sudo: a password is required");
+    refused.then(|| format!("passwordless sudo required on {machine}"))
 }
 
 /// One round trip that reads the reboot-relevant entries of `/run/booted-system` and of `$1`,

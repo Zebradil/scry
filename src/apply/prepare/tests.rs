@@ -594,6 +594,9 @@ async fn root_wrapper_uses_sudo_only_when_not_root() {
     assert_eq!(output.stdout, b"LC_ALL=C sudo -n echo as root\n");
     assert_eq!(sudo_refused(&Machine::Local, &output), None);
 
+    let output = run("1000", "echo 'sudo: a password is required' >&2").await;
+    assert_eq!(sudo_refused(&Machine::Local, &output), None);
+
     let output = run("1000", "echo 'sudo: a password is required' >&2; exit 1").await;
     assert_eq!(
         sudo_refused(&Machine::Local, &output).as_deref(),
