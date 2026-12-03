@@ -283,7 +283,8 @@ pub struct Preview {
 }
 
 /// Layers of one lane, run one after another; the stages of one layer run side by side,
-/// joined by `+`. A lane is a connected part of the `after` graph.
+/// joined by `+`. A lane is a connected part of the start graph: `after` edges plus group member
+/// order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lane {
     pub layers: Vec<Vec<Stage>>,

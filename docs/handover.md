@@ -18,9 +18,15 @@ spec is [`spec.md`](spec.md).
 - Next: wave 1, M11–M14 in parallel, plus the fleet's `scryRollout` output in the fleet
   repository (its own worktree there; not tracked in this roadmap). Then wave 2 (M15, M16), wave
   3 (M17), and M18 with the user at the keyboard.
-- Before wave 1, ask the user the kickoff questions once and save the answers: where work lands
-  (M0–M9 were squash-merged without approval; same again?), when to call them in, model and
-  effort, and that committed records use generic host names (the repository is public).
+- Kickoff answers (2026-12-03): apply milestones land on the integration branch
+  `wt/261203-184255-apply-mode`, each milestone branch merged with `--no-ff` so its commits stay;
+  the user fast-forwards `main` to it when all are done (no per-milestone PRs). Every milestone
+  gets a cursor-agent review (`cursor-agent -p --mode ask --trust --model gemini-4-neon-high`, run
+  by the orchestrator in the milestone worktree) besides the Claude review subagent. Call the user
+  only for real blockers. Opus; effort xhigh for M11, M12, M15, high otherwise. Committed records
+  use generic host names. The fleet's `scryRollout` is a PR in znix, left open for the user.
+- Wave 1 started 2026-12-03: M11–M14 implementers and the znix policy agent, each in its own
+  worktree branched from the integration branch (znix: from its `origin/main`).
 - Subagents cannot SSH in auto mode: M12 and M15 are tested on the fake seam only. Every
   real-machine step belongs to M18, run from the main session as one reviewable script.
 - ADR blocks: M11 0090, M12 0100, M13 0110, M14 0120, M15 0130, M16 0140, M17 0150, M18 0160.
