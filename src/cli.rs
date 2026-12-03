@@ -143,7 +143,8 @@ pub struct CommonArgs {
     /// Exit like diff(1): 0 no changes, 1 changes, 2 trouble
     #[arg(long)]
     pub exit_code: bool,
-    /// Configurations fetched at once
+    /// Configurations fetched at once; with `--apply` also prepared at once, and hosts outside
+    /// groups activated at once
     #[arg(long, value_name = "N", default_value_t = DEFAULT_JOBS)]
     pub jobs: NonZeroUsize,
     /// Concurrent `nix eval` / `colmena eval` calls; one NixOS evaluation takes about one core

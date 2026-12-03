@@ -64,14 +64,15 @@ cli::Cli
 With `--apply` (spec 15) the run continues after the review:
 
 ```text
-run::main ─ apply::policy                         beside the inventory; hooks built before prepare
-  ├─ per configuration whose review is done, ≤ --jobs:
+run::main ─ apply::policy                         after the inventory listing, before evaluation;
+  │                                               hooks built right after the read
+  ├─ per configuration whose review is done, ≤ --jobs (its own semaphore, in the review's task):
   │    apply::prepare (nix copy, sudo dry-activate + boot facts, check hooks via apply::hook)
-  │    apply::{dry_activate, impact} → apply::types::Impact ─► tui (approval state, beside the report)
-  ├─ tui returns the chosen hosts and actions
+  │    apply::{dry_activate, impact} → apply::types::Impact ─► tui::approve (beside the report)
+  ├─ tui::approve returns the chosen hosts and actions; the run kept each Impact it sent
   ├─ apply::schedule (pure) drives apply::execute → apply::verify, per host
   │    → apply::types::Event ─► apply::progress (log + bars on stderr)
-  └─ outcomes → exit code (15.10)
+  └─ execute::Summary → exit code (15.10)
 ```
 
 The approval state is a second input of the TUI, not part of the report (ADR 0080), so ADR
@@ -105,7 +106,9 @@ machine, their commands share round trips (6.1).
 tokio, multi-threaded (ADR 0001). One task per configuration under a `--jobs` semaphore;
 evaluations under an `--eval-jobs` semaphore; at most 4 commands per SSH connection inside the
 real seam. `tokio::time::timeout` bounds a configuration's fetch phase; Ctrl-C drops the run;
-both kill children by drop. Then `Exec::shutdown`, worktree and temporary directory removal,
+both kill children by drop. Signals reach the run as messages on a channel (`run::run`'s
+`interrupts`, fed by a task that holds the `SIGINT`, `SIGTERM` and `SIGHUP` listeners), so
+apply's execution can count them (15.10). Then `Exec::shutdown`, worktree and temporary directory removal,
 and the exit code with unfinished configurations counted as failed.
 
 Live status is a `tokio::sync::mpsc::unbounded_channel::<report::Configuration>`: each
@@ -121,6 +124,14 @@ quits the viewer; a signal (`SIGINT`, `SIGTERM`, `SIGHUP`) or a failed task sets
 on a terminal that hung up, crossterm blocks in `read` and the viewer never looks again, so
 `dispatch` also shuts the runtime down without joining its thread. Tests swap the viewer
 through `run::Env::viewer`. Text and JSON wait for the full `Report`.
+
+With `--apply` the run opens `tui::approve` the same way (`run::Env::approver`), with a second
+channel of `(name, Impact)`: each configuration's task prepares it after its review, under a
+semaphore of its own, so a slow copy holds no review back, and sends its impact. A user quit
+returns `chosen: None` and the run ends with exit 0; a signal or a failed task quits it as
+above. Once the viewer has returned with a choice, so the terminal is restored, the run executes
+in its own task: `apply::execute` and a loop that drains its events into the log
+(`run::Env::log`, `apply::progress` on stderr), joined; further signals go to the executor.
 
 ## Errors
 

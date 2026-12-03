@@ -24,9 +24,10 @@ Two modes:
 - **Revision** (`--base REV`): old is the same configuration built from git revision `REV`. No
   machine is contacted.
 
-scry changes nothing on any machine: it copies no closure, adds no GC root and activates
-nothing. The only write to a target is `colmena build` for nodes with `buildOnTarget`, which you
-ask for by not passing `--no-build`.
+Without `--apply`, scry changes nothing on any machine: it copies no closure, adds no GC root
+and activates nothing. The only write to a target is `colmena build` for nodes with
+`buildOnTarget`, which you ask for by not passing `--no-build`. With `--apply` it also rolls the
+change out, after you confirm in the TUI ([Apply mode](#apply-mode)).
 
 Not covered: derivation-level diffs (`nix-diff`), a build plan, Markdown output, comparing two
 sides on two different remote machines, and home-manager used as a NixOS or nix-darwin module.
@@ -88,6 +89,43 @@ scry paths --target root@web-a /nix/var/nix/profiles/system-41-link /run/current
   `~/.ssh/config`) unless `--target NAME=TARGET` says otherwise.
 - `--jobs`, `--eval-jobs`, `--timeout`, `--max-file-size`: see `scry <command> --help`.
 
+## Apply mode
+
+`--apply` adds a rollout to a deployed-mode review of NixOS configurations:
+
+```sh
+scry colmena --apply --on '@web'
+scry flake ~/src/fleet --apply --on 'web-*'
+```
+
+1. **Review** as usual, then **prepare** each configuration once its review ends: copy the new
+   toplevel to its target (`nix copy`), run `switch-to-configuration dry-activate` there, and run
+   the policy's check hooks. Each host gets an impact: `config only`, `restarts`, `reboot`,
+   `reboot pending`, or `unchanged`, `offline`, `prepare failed`, `apply unsupported`.
+2. **Approve** in the TUI: Space toggles a host, `o` cycles its action (`switch`, `boot`,
+   `reboot`), `a` twice starts. The hint line previews the order. `q` quits; nothing beyond
+   prepare's copies has changed.
+3. **Execute**: the TUI closes and a log with a progress bar per host runs on stderr. Each host:
+   `pre` hooks, system profile, `switch-to-configuration` through `systemd-run`, a reboot when
+   chosen, verification, `post` hooks. A failure stops the host and every host that waits on it.
+   The first Ctrl-C starts no further host; the second stops waiting.
+
+The order comes from the fleet flake's `scryRollout.<system>` output: groups rolled a few hosts
+at a time, `after` edges, hooks (executables, such as a drain or a lock), critical units and
+timeouts. Without it every host runs at once under `--jobs`. A colmena hive is read for it only
+when it is a flake. See [spec 15](docs/spec.md#15-apply-mode---apply) for the schema.
+
+```nix
+scryRollout.x86_64-linux = {
+  groups.web = { members = [ "web-a" "web-b" ]; concurrency = 1; hooks.pre = [ drain ]; };
+  after.web = [ "db-a" ];
+};
+```
+
+Root steps run through `sudo -n` when the target user is not root, so it must not need a
+password. `--apply` needs a terminal and cannot be combined with `--base`, `--format text|json` or
+`--exit-code`. It exits 0 when every chosen host is verified or you quit at approval, else 1.
+
 ## Output
 
 - `--format auto` (default): the TUI when stdout is a terminal, text otherwise.
@@ -113,6 +151,9 @@ configuration, `q` quit. The bottom line shows the hints.
 | Changes | 0 | 1 |
 | A configuration failed (error, timeout, unfinished on quit) | 1 | 2 |
 | Usage error | 2 | 2 |
+
+With `--apply`: 0 when every chosen host is verified or you quit at approval, 1 otherwise, 2 for
+a usage error.
 
 ## Environment
 
@@ -145,12 +186,14 @@ lookups slower than 3 s, complete nothing. The bash script needs no bash-complet
 `SCRY_FIXTURE=1` replaces every external command with a synthetic fleet of five configurations:
 one without changes, two with shared package, file and boot changes, one unreachable (absent at
 base in revision mode) and one that fails to evaluate. No machine is contacted and nothing is
-built. Works with every source flag, mode and output:
+built. Works with every source flag, mode and output, `--apply` included: its policy rolls the
+group `web` one host at a time, the first host reboots, and the second one's drain hook fails.
 
 ```sh
 SCRY_FIXTURE=1 scry colmena
 SCRY_FIXTURE=1 scry flake --on '*' --base main --format text
 SCRY_FIXTURE=1 scry colmena --on <Tab>
+SCRY_FIXTURE=1 scry colmena --apply
 ```
 
 The demo above is recorded in this mode from `docs/demo.tape`; `nix run .#demo` re-records it.
