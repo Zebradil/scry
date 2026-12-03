@@ -1,0 +1,30 @@
+---
+source: tests/apply.rs
+expression: ran.log
+---
+12:00:00 (run) apply 2 hosts
+12:00:00 (run) pre lock
+12:00:00 (run)   fleet locked
+12:00:00 (run) pre lock ok
+12:00:00 web-a pre drain
+12:00:00 web-a   drained web-a
+12:00:00 web-a set profile
+12:00:00 web-a activate boot
+12:00:00 web-a   activating the configuration... (boot)
+12:00:00 web-a reboot
+12:00:00 web-a wait down
+12:00:00 web-a wait up
+12:00:00 web-a verify
+12:00:00 web-a post undrain
+12:00:00 web-a   web-a serves again
+12:00:00 web-a verified
+12:00:00 web-b pre drain
+12:00:00 web-b   2 connections did not close within 30 s
+12:00:00 web-b failed: `drain` failed (exit 1): 2 connections did not close within 30 s
+12:00:00 (run) post unlock
+12:00:00 (run)   fleet unlocked
+12:00:00 (run) post unlock ok
+12:00:00 (run) finished
+
+web-a  verified
+web-b  failed: `drain` failed (exit 1): 2 connections did not close within 30 s

@@ -12,10 +12,11 @@
 //!
 //! The hive tags them `@db`, `@mail`, `@web` and `@eu`; the flake lists them under
 //! `nixosConfigurations`, and this machine's host name is `db-a`. Base is any revision; its
-//! worktree is told apart from the working tree by its path.
+//! worktree is told apart from the working tree by its path. The hive is a flake, so both
+//! sources have the policy of [`apply`] for `--apply`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{Fleet, Host, current_system, nixos_of, store_path};
 use crate::exec::Output;
@@ -23,6 +24,8 @@ use crate::exec::fake::{Fake, exit, ok};
 use crate::source::LOCATE;
 use crate::source::colmena::IN_DIR;
 use crate::transport::machine::{Machine, Remote};
+
+mod apply;
 
 /// A non-empty value turns the fixture run mode on.
 pub const ENV: &str = "SCRY_FIXTURE";
@@ -80,6 +83,19 @@ pub fn fake() -> Fake {
     let mut web_c = Host::new();
     web_c.unreachable = Some("connect to host web-c port 22: Connection refused".to_owned());
 
+    // Each machine holds the toplevels apply reads, old and new.
+    let mut targets = BTreeMap::new();
+    let mut h = Host::new();
+    let db_a = nixos_of(&mut h, false, "db-a");
+    targets.insert("local".to_owned(), apply::Target::new(h, &db_a));
+    for name in ["web-a", "web-b"] {
+        let mut h = Host::new();
+        let old = nixos_of(&mut h, true, name);
+        nixos_of(&mut h, false, name);
+        targets.insert(name.to_owned(), apply::Target::new(h, &old));
+    }
+    let targets: apply::Targets = Arc::new(Mutex::new(targets));
+
     // The hive's targets are `root@<name>`; the flake's are the bare names.
     let mut fleet = Fleet::new().host(Machine::Local, local);
     for (name, host) in [("web-a", web_a), ("web-b", web_b), ("web-c", web_c)] {
@@ -98,7 +114,7 @@ pub fn fake() -> Fake {
                 return None;
             };
             (c.program == "sh" && script == LOCATE.text())
-                .then(|| ok(format!("/{}", files.last().copied().unwrap_or_default())))
+                .then(|| ok(format!("/{}", files.first().copied().unwrap_or_default())))
         })
         .rule(move |_, c| {
             let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
@@ -120,6 +136,7 @@ pub fn fake() -> Fake {
             })
         })
         .on(Machine::Local, "colmena", &["--version"], ok("colmena 0.5.0\n"))
+        .rule(apply::nix)
         .rule(move |_, c| {
             let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
             if c.program != "nix" {
@@ -127,6 +144,7 @@ pub fn fake() -> Fake {
             }
             Some(match args[..] {
                 ["--extra-experimental-features", _, "build", ..] => ok(""),
+                ["--extra-experimental-features", _, "flake", "metadata", ..] => ok(""),
                 [.., "eval", "--json", "--no-write-lock-file", installable, "--apply", apply] => {
                     let (reference, set) = installable.split_once('#')?;
                     if set != "nixosConfigurations" {
@@ -168,6 +186,8 @@ pub fn fake() -> Fake {
             })
         })
         .on(Machine::Local, "hostname", &["-s"], ok("db-a\n"))
+        .rule(apply::on_targets(&targets))
+        .rule(apply::hooks)
         // Anything else is not part of the fixture: a missing program here, an unknown target
         // elsewhere.
         .rule(|machine, _| {
