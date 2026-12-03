@@ -1276,19 +1276,20 @@ per-host variables are unset. Hooks run through the command seam with their line
 
 ### 15.7 Approval
 
-When prepare has ended for a configuration, the TUI's list row gains a checkbox and the impact:
+When prepare has ended for a configuration, the TUI's list row gains a checkbox and the impact
+in place of the review status; the index column of 8.4 stays:
 
 ```text
-[x] node-a   reboot    kernel, systemd
-[x] web-a    restarts  4 units (sshd.service)
-    web-b    offline
-    db-a     unchanged
+1     db-a     unchanged
+2 [x] node-a   reboot    kernel, systemd
+3 [x] web-a    restarts  4 units (sshd.service)
+4     web-b    offline
 ```
 
 The detail pane shows the review as before, with an **Activation** block above the sections: the
 class, the action, the reboot reasons, the unit lists by verb (critical ones red) and the facts.
 Rows still preparing show `preparing…`. A one-line summary of the current choice stays in the hint
-line: `apply 6 hosts (3 reboot): (node-a → node-b + builder-a) → web-a ‖ web-c`. It renders the
+line: `apply 5 hosts (2 reboot): (node-a → node-b + builder-a) → web-a ‖ web-c`. It renders the
 scheduler's preview: lanes (connected parts of the start graph) joined by ` ‖ `; within a lane,
 layers one after another joined by ` → `; stages of one layer side by side joined by ` + `, in
 parentheses when there are several; a group with concurrency 1 as `a → b`, any other stage as
@@ -1298,7 +1299,7 @@ parentheses when there are several; a group with concurrency 1 as `a → b`, any
 |---|---|
 | Space | In the list: toggle the selected host's checkbox (no effect on a row that cannot be selected). In detail, as in 8.4 |
 | `o` | Cycle the selected host's action through the actions it offers |
-| `a` | Arm: the hint line reads `press a again to apply, any other key cancels`; `a` again starts execution. Until every configuration's review and prepare have ended, `a` only reads `still preparing`, so no host is left out by being slow |
+| `a` | Arm: the hint line reads `press a again to apply, any other key cancels`; `a` again starts execution; any other key only cancels, and Ctrl-C still quits. Until every configuration's review and prepare have ended, `a` only reads `still preparing`, so no host is left out by being slow |
 | `q`, Ctrl-C | Quit without applying |
 
 With no host checked, `a` reads `nothing to apply`. Every other key acts as in 8.4.

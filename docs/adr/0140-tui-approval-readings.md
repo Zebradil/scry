@@ -5,9 +5,13 @@ Spec 15.7 leaves some cases of the approval view open. These readings fill them;
 
 ## List
 
-- **The impact replaces the review status** once prepare has ended: the row reads `fetching…`
-  while the review runs, `preparing…` until prepare ends, then the impact. The index column of
-  8.4 stays, before the checkbox; 15.7's example leaves it out.
+- **The impact replaces the review status** once both the review and prepare have ended: the row
+  reads `fetching…` while the review runs, `preparing…` until prepare ends, then the impact. A
+  prepare result that arrives before its review (the run drains both channels) waits for it,
+  checkbox included. The index column of 8.4 stays, before the checkbox.
+- **The list takes up to half the screen** in apply mode, not a third, so the class and most of
+  the detail after it fit at common widths. A row cut at the pane edge still has its full detail
+  in the Activation block.
 - **The checkbox column** is blank for a host that cannot be selected and for one still
   preparing, `[ ]` for an unchecked host, `[x]` for a checked one. All gets a blank column.
 - **After the class**, padded to the widest class shown: the reboot reasons for `reboot` and
@@ -15,7 +19,7 @@ Spec 15.7 leaves some cases of the approval view open. These readings fill them;
   systemd restart counting as `systemd`) and the critical units in parentheses, red. Reasons are
   named by their entries in 15.3 (`kernel`, `kernel-params`, …), an inhibitor as
   `switch-inhibitors (<key>)`. An offline or failed host's error shows only in the Activation
-  block: the list is at most a third of the screen.
+  block, where long lines wrap.
 - **Class colours** (8.5 leaves them): `reboot` and `reboot pending` yellow, `offline` and
   `prepare failed` red, `unchanged` and `apply unsupported` dim.
 
@@ -39,7 +43,17 @@ Spec 15.7 leaves some cases of the approval view open. These readings fill them;
 - **The cancelling key** after the first `a` only cancels; it does not also act, so a key pressed
   out of habit cannot quit or change the choice behind the confirm. Ctrl-C still quits. Arrivals
   and prepare results do not cancel.
-- `still preparing` is checked before `nothing to apply`.
+- **The confirming `a` is a separate press**: an `a` less than 1 s after the one that armed
+  re-arms (the timer restarts) instead of confirming, and key repeat events are dropped while
+  armed. A held `a` arrives as a stream of presses on most terminals; its first repeat comes after
+  the keyboard's initial repeat delay (about 0.4–0.7 s by default), the rest closer together, so
+  every repeat re-arms. A pasted `aa` arrives as two presses at once and re-arms too. Limit: an
+  initial repeat delay set above 1 s lets a held `a` confirm.
+- `still preparing` is checked before `nothing to apply`, and holds until every selected
+  configuration has both its review and its prepare result.
+- **Prepare results**: a second result for a host is ignored, since each is sent once and a
+  replacement would reset the operator's choice behind an armed confirm; a result for a name not
+  selected is ignored.
 
 ## Hint line
 
@@ -55,9 +69,12 @@ Spec 15.7 leaves some cases of the approval view open. These readings fill them;
 `(name, Impact)`, each sent once, beside the policy and `--jobs` (`tui::Apply`). The loop drains
 configurations before prepare results. It returns `tui::Approved`: the review as `tui::run`
 returns it, and the checked hosts with their actions, or `None` when the user quit or the quit
-flag was set. The run keeps the full impacts it sent (boot ID, failed units) for execution.
+flag was set, also when the flag was set in the same poll as the confirming `a`. The run keeps the full impacts it sent (boot ID, failed units) for execution.
 
 ## Considered options
+
+- **Bracketed paste to tell a pasted `aa` from typing**: crossterm then delivers a paste as one
+  event, but the filter would need its own paste handling, and a held key would still confirm.
 
 - **The action as its own list column**: the list is clamped to a third of the screen, and the
   class with its reasons is what the operator scans; the action shows in the Activation block,
