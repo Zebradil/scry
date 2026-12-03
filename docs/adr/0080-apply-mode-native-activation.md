@@ -25,8 +25,9 @@ built for it. Hooks are executables named by string (`lib.getExe`), so they are 
 flake and carry their runtime inputs; scry builds them from the string's context.
 
 **Privilege.** The target user is commonly not root (colmena's `targetUser` with its default
-`sudo` escalation). scry runs root steps as `sudo -n sh -c '<script>'` and never prompts: a
-password requirement fails the host in prepare. Root steps include `dry-activate`.
+`sudo` escalation). scry runs root steps through a wrapper that checks `id -u` on the machine and
+otherwise runs `env LC_ALL=C sudo -n`, never prompting: a password requirement fails the host in
+prepare. Root steps include `dry-activate`.
 
 Facts this rests on, checked 2026-12-03 over SSH on five NixOS hosts of the author's fleet (Nix
 2.35.6, NixOS unstable), target user in `wheel`:
@@ -63,6 +64,9 @@ and runs the `switchInhibitors` pre-switch check for `switch` only (nixpkgs
 - Lost against deployers: colmena `deployment.keys` and deploy-rs magic rollback. Recovery after a
   failure is out of scope for now; a failure stops what depends on the host and is reported.
 - nix-darwin and home-manager configurations stay review-only (`apply unsupported`).
+- The command seam grows four capabilities for apply: environment variables for local commands
+  (hooks, `nix copy`), output lines streamed while a hook runs, the connection's ssh options for
+  `nix copy`'s own `ssh`, and a reset that drops a target's master after a reboot.
 - The approval state (impact, actions, order preview) is a second input of the TUI beside the
   report, not part of it: ADR 0003 holds for review output, and `--apply` excludes `--format
   json`, so the report schema does not change.

@@ -11,8 +11,10 @@ spec is [`spec.md`](spec.md).
 
 - M10 is done in the main session with the user: spec 15 (and 2, 3, 4, 6.1, 8.4, 11, 12, 14),
   GLOSSARY terms, ADR 0080, the `apply` module map in `architecture.md`, `src/apply/types.rs`, an
-  empty file per apply submodule (declared in `src/apply.rs`, so milestones never edit it), and
-  `indicatif` in `Cargo.toml`.
+  empty file per apply submodule (declared in `src/apply.rs`, so milestones never edit it),
+  `indicatif` in `Cargo.toml`, and the seam additions apply needs (`Command::env`,
+  `Exec::run_lines`, `Exec::ssh_options`, `Exec::reset`, `transport::ssh::join_nix_sshopts`), so
+  no apply milestone edits `exec` or `transport`.
 - Next: wave 1, M11–M14 in parallel, plus the fleet's `scryRollout` output in the fleet
   repository (its own worktree there; not tracked in this roadmap). Then wave 2 (M15, M16), wave
   3 (M17), and M18 with the user at the keyboard.
@@ -178,11 +180,15 @@ Give each implementer spec 15 in full (it is short), the GLOSSARY's apply terms,
 make it on `main`, between waves, and tell the running implementers.
 
 - **M11 policy**: the transform is an `--apply` function in Nix that walks the policy and turns
-  each hook string `s` into `{ exe = builtins.unsafeDiscardStringContext s; drvs =
-  builtins.attrNames (builtins.getContext s); }`. `<system>` comes from `nix config show system`.
+  each hook string `s` into `{ exe = builtins.unsafeDiscardStringContext s; installables = …; }`,
+  mapping `builtins.getContext s` per spec 15.5: `outputs` entries to `<drv>^<out>` each,
+  `allOutputs` to `<drv>^*`, `path` entries to nothing. Test a `"${./x.sh}"` hook and a
+  multi-output one. Hook builds get an out-link in the run's temporary directory. `<system>` comes from `nix config show system`.
   A missing output is recognised by `does not provide attribute` on stderr (as the flake listing
   does, ADR 0051). Validation errors of 15.5 each name the offender; test every one. `Group`
-  defaults `concurrency` to 1 through serde; a 0 must still be rejected.
+  defaults `concurrency` to 1 through serde; a 0 must still be rejected. Start-graph cycles
+  include group member order (spec 15.5): test `after.<member> = [ "<its group>" ]` and a
+  member after a later member.
 - **M12 prepare and impact**: `dry-activate` prints on stderr. Real output starts with `Not
   checking switch inhibitors (action = dry-activate)` and `would activate the configuration...`
   and contains activation scripts' own lines (sops-nix): unknown lines are skipped. Line shapes:
@@ -191,20 +197,28 @@ make it on `main`, between waves, and tell the running implementers.
   refuses any action unless `geteuid() == 0`: the inspection script runs under `sudo -n sh -c`
   when the target user is not root; sudo's `a password is required` becomes `passwordless sudo
   required on <target>`. Switch inhibitors: compare keys present in both JSON files, as nixpkgs'
-  `switchable-system.nix` does. `nix copy` runs locally with `NIX_SSHOPTS` built from the
-  connection's options so it rides the run's master (`transport::ssh`).
+  `switchable-system.nix` does. `nix copy` runs locally with `Command::env` setting
+  `NIX_SSHOPTS` to `join_nix_sshopts(exec.ssh_options(remote))`. Root steps go through the
+  `id -u` wrapper of spec 15.11 (also for this machine). `no-changes` hosts get the
+  pending-reboot read (spec 15.3 case 4). Hooks run with `Exec::run_lines`; their name is the
+  executable's file name.
 - **M13 scheduler**: pure, no tokio; a state machine the executor feeds with "host ended with
-  outcome" and asks for "hosts to start now". The order preview is `apply::types::Preview`.
+  outcome" and asks for "hosts to start now". The order preview is `apply::types::Preview`:
+  lanes are connected parts of the start graph, layers its topological levels.
   Unchosen, unchanged, offline or unselected hosts never hold back an `after` edge.
 - **M14 progress**: consumes `Event`s only. Snapshot the log without bars; bars only when stderr
   is a terminal and colour is on. indicatif's `MultiProgress::println` prints above the bars.
-- **M15 executor**: `systemd-run` flags exactly as spec 15.8 lists (from `nixos-rebuild-ng`).
-  After `systemctl reboot` the shared master dies: drop the connection and open a new one
-  (ADR 0010's guard re-arms when the socket is gone). The fake seam answers by stateless rules;
+- **M15 executor**: `systemd-run` flags exactly as spec 15.8 lists (from `nixos-rebuild-ng`, minus
+  `--collect`). After `systemctl reboot` (exit 255 is expected) the master is dead or hung: call
+  `Exec::reset` before waiting for the host to come up and after each failed poll. A failed
+  run-level `pre` hook blocks every host but still runs the run-level `post` hooks, with
+  `Event::RunHookEnded` for each. The fake seam answers by stateless rules;
   reboot scenarios capture an `Arc<Mutex<…>>` in a rule for the boot ID and
   `/run/booted-system`.
 - **M16 TUI**: the approval state comes beside the report, not inside it (ADR 0080). Space in
-  the list toggles the checkbox only in apply mode; without `--apply` it keeps 8.4's meaning.
+  the list toggles the checkbox only in apply mode; without `--apply` it keeps 8.4's meaning. `a`
+  reads `still preparing` until every configuration's prepare has ended. The summary line renders
+  `Preview` layers with ` → `, stages within a layer with ` + `.
 - **M17 wiring**: README line "scry changes nothing on any machine" gains "without `--apply`".
   `--apply` conflicts are usage errors (exit 2); the terminal check covers stdin
   and stdout. Fixture fleet scenarios: a host that reboots, a group rolled one at a time, a

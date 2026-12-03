@@ -22,7 +22,7 @@ submodules in its own module file, and never edits `lib.rs`.
 | `boot` | Boot section | M2 | pure |
 | `render::{text, json}` | text and JSON output, colour choice | M3 | writes |
 | `shared` | shared changes, `(also in N)` | M3 | pure |
-| `exec` | the seam: `Exec`, `Command`, `Output`, `ExecError` (M0); `process` real, `fake` (M4) | M0/M4 | seam |
+| `exec` | the seam: `Exec`, `Command`, `Output`, `ExecError` (M0); `process` real, `fake` (M4); env, line streaming, ssh options, reset (M10) | M0/M4/M10 | seam |
 | `transport::machine` | `Machine` (local or remote), `Remote`, `Target` | M0 | — |
 | `transport::{ssh, script}` | ssh argv, connection sharing, remote script quoting and `PATH` | M4 | pure |
 | `fetch::{probe, listing, content, references}` | round trips per side's machine (6.2) | M5 | seam |
@@ -91,6 +91,12 @@ machine, their commands share round trips (6.1).
 - On a remote machine the argv is single-quoted word by word into one `ssh` command line. Scripts
   are `sh -c <script>` built with `transport::script`; data goes on stdin.
 - Dropping the future kills the child. `shutdown()` runs once at the end, also after Ctrl-C.
+- For apply mode (M10): `Command::env` adds environment variables to a local command (refused
+  remotely); `run_lines` streams output lines to a channel as they arrive, for hooks;
+  `ssh_options(&Remote)` gives the connection's ssh options, sharing included, for a child that
+  runs its own `ssh` (`nix copy` through `NIX_SSHOPTS`, joined with `transport::ssh::join_nix_sshopts`);
+  `reset(&Remote)` stops the tool's master and forgets the connection, after a reboot. The fake
+  takes the trait's defaults: lines after exit, options without sharing, no-op reset.
 - The run holds an `Arc<dyn Exec>`: real in production, fake in tests and the fixture mode
   (`SCRY_FIXTURE`, `run::exec_from_env`, ADR 0060). Completion uses the same choice.
 

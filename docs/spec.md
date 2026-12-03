@@ -1098,8 +1098,8 @@ scry flake [REF] --apply [--on SEL] [--target NAME=TARGET]... [--no-build] [--jo
    build step, as in 8.4.
 2. **Policy**: evaluated once, beside the inventory (15.5). An invalid policy is a fatal error before
    the build.
-3. **Prepare**: per configuration whose review is `done`, up to `--jobs` at once, while the TUI shows
-   the review (15.3).
+3. **Prepare**: per configuration once its review has ended, up to `--jobs` at once, while the TUI
+   shows the review (15.3).
 4. **Approve**: checkboxes, actions and the order preview in the TUI; the confirm key starts
    execution (15.7).
 5. **Execute** and **verify**: the TUI closes, and a log with progress bars runs until every chosen
@@ -1109,22 +1109,35 @@ Quitting the TUI before confirming changes nothing on any machine beyond what pr
 
 ### 15.3 Prepare
 
-Per configuration whose review status is `done`. A configuration whose review is `no-changes` is
-`unchanged`; one whose review failed is `offline` when the error is an ssh failure (exit 255, 9)
-and `prepare failed` with the review's error otherwise. Prepare steps, in order:
+Per configuration, once its review has ended, up to `--jobs` at once. Its starting point decides
+the steps, checked in this order:
+
+1. The review failed with an ssh failure (exit 255, 9): `offline`, no step.
+2. The review failed otherwise: `prepare failed` with the review's error, no step. Both come first
+   because a review that fails before the new side's probe leaves the closure kind `unknown`.
+3. The closure kind is not NixOS: `apply unsupported`, no step.
+4. The review is `no-changes`: only the **pending-reboot read**, one round trip without root that
+   reads the reboot-relevant entries (step 2's list, without `switch-inhibitors`) under
+   `/run/booted-system` and `/run/current-system`, the boot ID and the failed units. No
+   difference: `unchanged`. A difference: `reboot pending` (15.4).
+5. The review is `done`: the steps below.
+
+Steps for a `done` configuration, in order:
 
 1. **Copy**: `nix copy --substitute-on-destination --to ssh-ng://<target> <toplevel>`, run on this
    machine. Skipped when the new side is already on its target (`buildOnTarget`,
-   `--build-on-target`, or a configuration without a target). Its ssh reuses the run's connection
-   to the target: `NIX_SSHOPTS` for the child is the user's `NIX_SSHOPTS`, then the hive's
-   `sshOptions` and `-p <port>`, then scry's multiplexing options (6.1). The copy has no timeout,
-   like a build.
+   `--build-on-target`, or a configuration without a target). Its `NIX_SSHOPTS` is the
+   connection's ssh options (`Exec::ssh_options`: `BatchMode=yes`, the user's `NIX_SSHOPTS`, the
+   hive's `sshOptions` and port, scry's sharing options) joined so that Nix splits them back
+   (4.8). So the copy rides the run's master and never prompts while the TUI owns the terminal.
+   The copy has no timeout, like a build.
 2. **Inspect**: one round trip as root (15.11) on the target that runs
    `<toplevel>/bin/switch-to-configuration dry-activate` and reads: the link targets of `kernel`,
-   `initrd`, `kernel-modules` and `systemd` under `/run/booted-system` and under the new toplevel;
-   `switch-inhibitors` under `/run/current-system` and under the new toplevel (absent reads as
-   `{}`); the boot ID (`/proc/sys/kernel/random/boot_id`); the failed units
-   (`systemctl --failed --plain --no-legend`, first column). `--timeout` bounds this step.
+   `initrd`, `kernel-modules` and `systemd`, and the text of `kernel-params`, under
+   `/run/booted-system` and under the new toplevel; `switch-inhibitors` under
+   `/run/current-system` and under the new toplevel (absent reads as `{}`); the boot ID
+   (`/proc/sys/kernel/random/boot_id`); the failed units (`systemctl --failed --plain
+   --no-legend`, first column). `--timeout` bounds this step.
 3. **Check hooks** of the host and its group, on this machine (15.6). Each one's stdout, trimmed,
    becomes a **fact** shown with the host, such as `3 builds running`. A failing check hook fails
    prepare for that host.
@@ -1139,8 +1152,9 @@ lines of their own (sops-nix does).
 the shape `would <verb> the following units: <a>, <b>` fill the unit lists for the verbs `stop`,
 `restart`, `reload` and `start`; `would restart systemd` sets the systemd restart. Every other line
 is ignored, including `would NOT stop the following changed units`, the `user units` lines, the
-swap-device lines and lines of activation scripts. A non-zero exit fails prepare with its first
-stderr line.
+swap-device lines and lines of activation scripts. A non-zero exit fails prepare with the last
+stderr line that starts with `Error:`, else the last non-empty one: the lines before an error are
+the switch-inhibitor notice and activation scripts' own output.
 
 ### 15.4 Impact
 
@@ -1149,20 +1163,24 @@ it.
 
 | Class | When | Default | Selectable |
 |---|---|---|---|
-| `unchanged` | review `no-changes`: same toplevel | unchecked | no |
+| `unchanged` | review `no-changes`, no reboot pending | unchecked | no |
 | `config only` | prepared, no reboot reason, all unit lists empty, no systemd restart | checked, `switch` | yes |
 | `restarts` | prepared, no reboot reason, some unit list non-empty or a systemd restart | checked, `switch` | yes |
-| `reboot` | prepared, at least one reboot reason | checked, `reboot` | yes |
+| `reboot` | prepared, at least one reboot reason | checked, `reboot` (`boot` for this machine) | yes |
+| `reboot pending` | review `no-changes`, but the booted system differs from the current one in a reboot reason | checked, `reboot` | yes, except this machine |
 | `offline` | the review's ssh failed | — | no |
 | `prepare failed` | review error other than ssh, or a failed prepare step | — | no |
 | `apply unsupported` | closure kind other than NixOS | — | no |
 
-- **Reboot reasons**: `kernel`, `initrd`, `kernel-modules` or `systemd` link targets differ between
-  `/run/booted-system` and the new toplevel (compared with the booted system, not the current one,
-  so a host already switched but not rebooted still asks for a reboot); or `switch-inhibitors`
-  differ, where a key present in both files changed value, as nixpkgs' own pre-switch check
-  compares them. A changed inhibitor makes `switch-to-configuration switch` refuse, so the action
-  `switch` is not offered for that host.
+- **Reboot reasons**: the `kernel`, `initrd`, `kernel-modules` or `systemd` link target or the
+  `kernel-params` text (whitespace folded as in 7.5) differs between `/run/booted-system` and the
+  new toplevel; or `switch-inhibitors` differ, where a key present in both files changed value, as
+  nixpkgs' own pre-switch check compares them. Comparing with the booted system catches a host that
+  was switched but not rebooted before this change. A changed inhibitor makes
+  `switch-to-configuration switch` refuse, so the action `switch` is not offered for that host.
+- **Reboot pending**: a host that already runs its new toplevel (switched outside scry, or with
+  `switch` in an earlier run) but booted an older one. It offers only `reboot`, which skips the
+  profile change and the switch (15.8).
 - **Critical units**: a built-in set, `sshd.service`, `systemd-networkd.service`,
   `NetworkManager.service`, `tailscaled.service`, `nix-daemon.service`, `dbus.service` and a
   systemd restart, plus the policy's `criticalUnits` for the run, the host's group and the host. A
@@ -1181,8 +1199,10 @@ nix eval --json <flake>#scryRollout.<system> --apply <transform>
 
 `<flake>` is the hive's directory for `scry colmena` (a hive without `flake.nix` has no policy) and
 `REF` for `scry flake`; `<system>` is this machine's (`nix config show system`). `<transform>` is a
-scry-provided function that replaces every hook string by `{ exe, drvs }`: `exe` the string without
-its context, `drvs` the derivations its context names (`builtins.getContext`). A missing
+scry-provided function that replaces every hook string by `{ exe, installables }`: `exe` the string
+without its context; `installables` from its context (`builtins.getContext`): `<drv>^<output>` for
+each output an entry names, `<drv>^*` for an entry with `allOutputs`, nothing for a plain store path
+(`"${./hook.sh}"`, already in the store). A missing
 `scryRollout` or `scryRollout.<system>` (stderr says `does not provide attribute`) is the default
 policy: every host in parallel under `--jobs`, no hooks, built-in critical units, default timeouts.
 Any other evaluation failure is fatal.
@@ -1207,13 +1227,20 @@ scryRollout.<system> = {
 ```
 
 A **hook** is a string naming an executable, usually `lib.getExe` of a `writeShellApplication`, so
-it is pinned with the flake and carries its runtime inputs. scry builds every hook's `drvs` on this
-machine (`nix build --no-link '<drv>^*'`) before prepare; a failed build is fatal.
+it is pinned with the flake and carries its runtime inputs. Its **name**, in the log, facts and
+progress bars, is the executable's file name. Before prepare, scry builds every hook's
+`installables` on this machine in one `nix build --out-link <run temp dir>/hooks …`, so a garbage
+collection during a long approval cannot remove them; `--no-build` skips only the toplevels' build,
+not this one. A failed build is fatal.
 
 Validation, each a fatal error naming the offender: a group member or `hosts` key that names no
-configuration of the source; a configuration in two groups; a group and a configuration with the
-same name; an `after` name that is neither; an `after` cycle; `concurrency` below 1; a `check` hook
-at the run level; a timeout below 1 s. Names refer to configurations of the source, selected or
+configuration of the source; a configuration twice in one group or in two groups; a group and a
+configuration with the same name; an `after` name that is neither; a cycle in the start graph;
+`concurrency` below 1; a `check` hook at the run level; a timeout below 1 s. The **start graph** has
+one node per configuration and an edge for each `after` entry, expanded to every member of a named
+group, and for each pair of consecutive group members (a member starts no earlier than the one
+before it, whatever the concurrency). A cycle there would deadlock the scheduler, so the error
+names its hosts. Names refer to configurations of the source, selected or
 not, so `--on` never makes a policy invalid.
 
 Per host, hooks run in the order run level (`pre` only, once), group, host; `post` runs in the
@@ -1228,19 +1255,21 @@ under the host's prefix (15.10). Exit 0 means go on; anything else, or its timeo
 
 | Variable | Value |
 |---|---|
-| `SCRY_HOST` | the configuration name; empty for run-level hooks |
-| `SCRY_TARGET` | `[user@]host` for the hook's own `ssh`; empty for run-level hooks and local configurations |
+| `SCRY_HOST` | the configuration name |
+| `SCRY_TARGET` | `[user@]host` for the hook's own `ssh`; empty for a configuration without a target |
 | `SCRY_PHASE` | `check`, `pre` or `post` |
-| `SCRY_ACTION` | `switch` or `boot` (`reboot` is `boot` plus `SCRY_REBOOT=1`); empty in `check` |
-| `SCRY_REBOOT` | `1` when the host reboots, else `0` |
+| `SCRY_ACTION` | `switch` or `boot` (`reboot` is `boot` plus `SCRY_REBOOT=1`); unset in `check`, where no action is chosen yet |
+| `SCRY_REBOOT` | `1` when the host reboots, else `0`; unset in `check` |
 | `SCRY_TOPLEVEL` | the new toplevel |
-| `SCRY_UNITS_RESTART`, `SCRY_UNITS_STOP` | space-separated unit names from `dry-activate` |
+| `SCRY_UNITS_RESTART`, `SCRY_UNITS_STOP` | space-separated unit names from `dry-activate`; empty for `reboot pending` |
 
-Run-level hooks get `SCRY_PHASE` and `SCRY_HOSTS`, the chosen hosts space-separated.
+Run-level hooks get only `SCRY_PHASE` and `SCRY_HOSTS`, the chosen hosts space-separated; the
+per-host variables are unset. Hooks run through the command seam with their lines streamed
+(`Exec::run_lines`); a timeout kills the hook's process group.
 
 ### 15.7 Approval
 
-When prepare is done for a configuration, the TUI's list row gains a checkbox and the impact:
+When prepare has ended for a configuration, the TUI's list row gains a checkbox and the impact:
 
 ```text
 [x] node-a   reboot    kernel, systemd
@@ -1252,14 +1281,17 @@ When prepare is done for a configuration, the TUI's list row gains a checkbox an
 The detail pane shows the review as before, with an **Activation** block above the sections: the
 class, the action, the reboot reasons, the unit lists by verb (critical ones red) and the facts.
 Rows still preparing show `preparing…`. A one-line summary of the current choice stays in the hint
-line: `apply 6 hosts (3 reboot): node-a → node-b → node-c ‖ builder-a ‖ web-a, web-c`, with groups in
-order, `‖` between independent lanes and `after` edges as lane order.
+line: `apply 6 hosts (3 reboot): (node-a → node-b + builder-a) → web-a ‖ web-c`. It renders the
+scheduler's preview: lanes (connected parts of the start graph) joined by ` ‖ `; within a lane,
+layers one after another joined by ` → `; stages of one layer side by side joined by ` + `, in
+parentheses when there are several; a group with concurrency 1 as `a → b`, any other stage as
+`a, b`.
 
 | Key | Action |
 |---|---|
 | Space | In the list: toggle the selected host's checkbox (no effect on a row that cannot be selected). In detail, as in 8.4 |
 | `o` | Cycle the selected host's action through the actions it offers |
-| `a` | Arm: the hint line reads `press a again to apply, any other key cancels`. `a` again starts execution while prepare is done for every checked host; otherwise it reads `still preparing` |
+| `a` | Arm: the hint line reads `press a again to apply, any other key cancels`; `a` again starts execution. Until every configuration's review and prepare have ended, `a` only reads `still preparing`, so no host is left out by being slow |
 | `q`, Ctrl-C | Quit without applying |
 
 With no host checked, `a` reads `nothing to apply`. Every other key acts as in 8.4.
@@ -1273,24 +1305,35 @@ The TUI closes; the terminal returns to normal mode. A scheduler runs the chosen
 - `after.X = [ Y ]`: X (a host, or every member of a group) starts after Y (a host, or every member
   of a group) has ended. A Y that is unchecked, unchanged, offline or not selected does not hold X
   back.
-- The run-level `pre` hooks run before the first host starts, the run-level `post` hooks after the
-  last one ends, also when a host failed.
+- The run-level `pre` hooks run, in order, before the first host starts. If one fails, no host
+  starts, and every chosen host ends `blocked by <hook>`.
+- The run-level `post` hooks run after the last host ends: also when a host failed, and also when a
+  run-level `pre` hook failed, so they must tolerate a run whose `pre` hooks did not all run (an
+  unlock that was never locked).
 
 Per host, in order (root commands per 15.11):
 
 1. `pre` hooks.
-2. `nix-env -p /nix/var/nix/profiles/system --set <toplevel>`.
-3. `systemd-run -E LOCALE_ARCHIVE -E NIXOS_INSTALL_BOOTLOADER --collect --no-ask-password --pipe
-   --quiet --service-type=exec --unit=scry-switch-to-configuration --wait
-   <toplevel>/bin/switch-to-configuration <switch|boot>`, as `nixos-rebuild` does on a remote host,
-   so the switch survives a dropped ssh connection. If the connection drops while it runs (a
-   network restart), scry reconnects and polls `systemctl is-active
-   scry-switch-to-configuration.service` until it is inactive, then goes on to verification, which
-   decides. A non-zero exit fails the host with its last stderr line.
-4. For `reboot`: `systemctl reboot`, then wait for the target's ssh to stop answering
-   (`rebootDown`), then to answer again (`rebootUp`), polling every 5 s with a fresh connection
-   each try. A reboot ends the run's shared connection to that target (ADR 0010): scry drops that
-   master and opens a new one.
+2. `nix-env -p /nix/var/nix/profiles/system --set <toplevel>`. Skipped for `reboot pending`.
+3. `systemd-run -E LOCALE_ARCHIVE -E NIXOS_INSTALL_BOOTLOADER --no-ask-password --pipe --quiet
+   --service-type=exec --unit=scry-switch-<run id> --wait
+   <toplevel>/bin/switch-to-configuration <switch|boot>`, as `nixos-rebuild` runs it on a remote
+   host, so the switch survives a dropped ssh connection; `<run id>` is the run's start time,
+   `YYYYmmddHHMMSS`. Without `--collect`, a failed switch leaves its unit failed for the operator to
+   inspect, and verification sees it as a new failed unit. A non-zero exit fails the host with the
+   last stderr line. If the connection drops while it runs (a network restart), scry resets the
+   connection (`Exec::reset`) and polls `systemctl show --property=ActiveState,Result <unit>` every
+   5 s until `ActiveState` is neither `active`, `activating` nor `deactivating`: `Result=success`
+   (also what an unloaded unit reports) goes on, anything else fails the host with
+   `switch-to-configuration <action> failed: Result=<result>`. `activation` bounds this step,
+   polling included. Skipped for `reboot pending`.
+4. For `reboot`: `systemctl reboot`; exit 0 and an ssh failure (the connection dropping) both count
+   as sent. Then wait for the host to go down: poll every 5 s with `cat
+   /proc/sys/kernel/random/boot_id`, each poll bounded by 5 s; a poll that fails, times out or reads
+   a boot ID other than prepare's means down (a fast reboot can come back between two polls).
+   `rebootDown` bounds this wait. Then reset the connection, since the master died with the old
+   boot (ADR 0010), and wait for the host to come up: poll every 5 s, resetting the connection after
+   each failed poll, until a poll reads a boot ID other than prepare's. `rebootUp` bounds this wait.
 5. Verification (15.9).
 6. `post` hooks.
 
@@ -1302,7 +1345,7 @@ A host is **verified** when all of these hold, else it **failed** with the first
 
 - The planned toplevel is what `/run/current-system` resolves to after `switch`,
   `/nix/var/nix/profiles/system` after `boot`, and both `/run/booted-system` and
-  `/run/current-system` after `reboot`.
+  `/run/current-system` after `reboot` (`reboot pending` included).
 - After a reboot, the boot ID differs from the one prepare read.
 - `systemctl is-system-running --wait` prints `running` or `degraded` within `settle`.
 - No unit is failed that was not failed in prepare's snapshot.
@@ -1320,8 +1363,10 @@ Recovery is out of scope (14).
 hook output indented under it; failures red, verified green. Below the log, one progress bar per
 host shows its current step and elapsed time, pinned at the bottom, with the log scrolling above
 (indicatif `MultiProgress`). When stderr is not a terminal or colour is off, there are no bars and
-no colour. The log goes to stderr. At the end, a summary lists every chosen host with `verified`,
-`failed: <reason>`, `blocked by <host>` or `interrupted`.
+no colour. The log goes to stderr. A run-level hook gets a log line when it starts and when it
+ends, red with its error when it failed. At the end, a summary lists every failed run-level hook,
+then every chosen host with `verified`, `failed: <reason>`, `blocked by <host or hook>` or
+`interrupted`.
 
 **Ctrl-C** (or `SIGTERM`, `SIGHUP`): the first starts no further host and prints `stopping: started
 hosts finish`; hosts already started run their whole procedure, through `post` hooks, and the
@@ -1334,15 +1379,17 @@ any host failed, was blocked or interrupted, or a run-level hook failed; 2 for u
 
 ### 15.11 Privilege and commands on a target
 
-- When the target user is `root`, root steps run as they are. Otherwise a root step is
-  `sudo -n sh -c '<script>'`, built with the rules of 6.1 (login shell, `PATH`). `sudo` never
-  prompts: a password requirement fails that host's prepare with `passwordless sudo required on
-  <target>`.
+- Whether a root step needs `sudo` is decided on the machine itself, since the user may come
+  from `~/.ssh/config` or be this machine's: a root step runs as `sh -c '<root wrapper>' sh
+  <argv…>`, with the wrapper `if [ "$(id -u)" -eq 0 ]; then exec "$@"; fi; exec env LC_ALL=C sudo
+  -n "$@"` after 6.1's `PATH` preamble, and the step's script as the argv (`sh -c <script>`).
+  `sudo` never prompts; `LC_ALL=C` keeps its messages in English, so `sudo: a password is
+  required` fails that host's prepare with `passwordless sudo required on <target>`.
 - Root steps: the prepare inspection (15.3 step 2, since `switch-to-configuration` refuses to run
   as another user, even for `dry-activate`), `nix-env --set`, `systemd-run`, `systemctl reboot`.
   Verification reads need no root.
 - `nix copy` needs the target user to be trusted by the target's Nix daemon (`trusted-users`), or
   the paths signed by a key it trusts. scry does not sign.
-- Allowed commands on a target in apply mode, beyond 6.1's list: `sudo`, `nix-env`,
+- Allowed commands on a target in apply mode, beyond 6.1's list: `id`, `env`, `sudo`, `nix-env`,
   `systemd-run`, `systemctl`, the new toplevel's `switch-to-configuration`, and `nix-daemon
   --stdio` for `nix copy`. Every one goes through the command seam (11).

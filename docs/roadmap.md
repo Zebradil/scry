@@ -30,7 +30,7 @@ that is not done.
 | M7 | TUI: state, rendering, keys, filter, tree view, wrap, live status, OSC 52 | 8.4 | M3 | done |
 | M8 | Fixture run mode, dynamic shell completions, README | 10, 11, 13 | M6, M7 | done |
 | M9 | Acceptance checks on real machines, recorded as ADRs | 11.1 | all | done |
-| M10 | Apply contract: spec 15 and the 6.1/14 changes, GLOSSARY, ADR 0080, module map, `apply::types`, submodule skeleton, `indicatif` | 15 | — | done |
+| M10 | Apply contract: spec 15 and the 6.1/14 changes, GLOSSARY, ADR 0080, module map, `apply::types`, submodule skeleton, `indicatif`; seam additions (`Command::env`, `run_lines`, `ssh_options`, `reset`) | 15 | — | done |
 | M11 | Policy reader: `nix eval` of `scryRollout.<system>` with the hook transform, validation, missing output means defaults, hook builds | 15.5 | M10 | |
 | M12 | Prepare and impact: copy, root inspection, `dry-activate` reader, reboot reasons incl. switch inhibitors, failed-unit snapshot, critical units, check hooks; the hook runner shared with M15 | 15.3, 15.4, 15.6, 15.11 | M10 | |
 | M13 | Scheduler, pure: groups, concurrency, `after`, `--jobs`, unchosen hosts, failure propagation, order preview | 15.8, 15.9 | M10 | |
@@ -88,3 +88,8 @@ Tracked as issues in the GitHub repository `zebradil/scry` (created 2026-11-13, 
   0/1/2, timeouts with policy override, an armed `a` confirm, a per-system policy with
   `lib.getExe` hooks, `nix copy --substitute-on-destination`, `sudo -n` only, a changed switch
   inhibitor is a reboot reason. M10 written in the main session: spec 15, `apply::types`.
+- 2026-12-03: M10 review (PR #72) fixed before merge: seam additions for env, streamed lines, ssh
+  options and reset; a run-level hook end event; hook installables per output with out-links;
+  duplicate members and start-graph cycles rejected; `kernel-params` as a reboot reason; a
+  `reboot pending` class; `a` waits for every prepare; the switch unit without `--collect`; reboot
+  waits read the boot ID; root decided by `id -u` on the target, `sudo` under `LC_ALL=C`.

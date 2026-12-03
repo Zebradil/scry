@@ -30,6 +30,8 @@ pub enum Class {
     ConfigOnly,
     Restarts,
     Reboot,
+    /// Same toplevel, but the booted system differs in a reboot reason: only a reboot is left.
+    RebootPending,
     Offline,
     PrepareFailed,
     Unsupported,
@@ -55,9 +57,13 @@ impl Impact {
     }
 }
 
-/// A host that prepare finished for: closure on the target, `dry-activate` read.
+/// A host that prepare finished for: closure on the target, `dry-activate` read; or, with
+/// `pending`, a host already running its new toplevel that still waits for a reboot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
+    /// The new toplevel is already the current system: no copy, no `dry-activate`, no profile
+    /// change; `reboot` lists why the booted system differs (spec 15.4).
+    pub pending: bool,
     pub units: Units,
     /// Units from `units.stop` and `units.restart` that are critical, plus `systemd` for a
     /// systemd restart.
@@ -74,7 +80,9 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn class(&self) -> Class {
-        if !self.reboot.is_empty() {
+        if self.pending {
+            Class::RebootPending
+        } else if !self.reboot.is_empty() {
             Class::Reboot
         } else if self.units.is_empty() {
             Class::ConfigOnly
@@ -88,7 +96,9 @@ impl Prepared {
             .reboot
             .iter()
             .any(|r| matches!(r, RebootReason::SwitchInhibitor(_)));
-        let order: &[Action] = if self.reboot.is_empty() {
+        let order: &[Action] = if self.pending {
+            &[Action::Reboot]
+        } else if self.reboot.is_empty() {
             &[Action::Switch, Action::Boot, Action::Reboot]
         } else {
             &[Action::Reboot, Action::Boot, Action::Switch]
@@ -129,6 +139,7 @@ pub enum RebootReason {
     Initrd,
     KernelModules,
     Systemd,
+    KernelParams,
     /// The inhibitor key whose value changed.
     SwitchInhibitor(String),
 }
@@ -136,6 +147,7 @@ pub enum RebootReason {
 /// A check hook's trimmed stdout (spec 15.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
+    /// The hook's name: its executable's file name, as everywhere a hook is named.
     pub hook: String,
     pub text: String,
 }
@@ -235,10 +247,11 @@ pub struct Hooks {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hook {
-    /// The executable's path, without string context.
+    /// The executable's path, without string context. Its file name is the hook's name.
     pub exe: String,
-    /// Derivations the string's context names; built before prepare.
-    pub drvs: Vec<String>,
+    /// `<drv>^<output>` for each derivation output the string's context names; built before
+    /// prepare. Plain store paths in the context need no build.
+    pub installables: Vec<String>,
 }
 
 /// Timeouts in seconds; `None` falls through to the next level, then [`Timeouts::DEFAULT`]
@@ -269,10 +282,11 @@ pub struct Preview {
     pub lanes: Vec<Lane>,
 }
 
-/// Stages of one lane, run one after another.
+/// Layers of one lane, run one after another; the stages of one layer run side by side,
+/// joined by `+`. A lane is a connected part of the `after` graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lane {
-    pub stages: Vec<Stage>,
+    pub layers: Vec<Vec<Stage>>,
 }
 
 /// A group (`group` set, hosts in member order) or hosts in no group.
@@ -295,6 +309,12 @@ pub enum Event {
     RunHook {
         phase: Phase,
         hook: String,
+    },
+    /// A run-level hook ended; `error` when it failed (spec 15.8).
+    RunHookEnded {
+        phase: Phase,
+        hook: String,
+        error: Option<String>,
     },
     Step {
         host: String,
@@ -319,6 +339,7 @@ pub enum Event {
 pub enum Step {
     /// Held back by its group, an `after` edge or `--jobs`.
     Waiting,
+    /// `hook` is the hook's name, as in [`Fact`].
     Hook {
         phase: Phase,
         hook: String,
@@ -350,6 +371,7 @@ mod tests {
 
     fn prepared(reboot: Vec<RebootReason>, local: bool) -> Prepared {
         Prepared {
+            pending: false,
             units: Units::default(),
             critical: Vec::new(),
             reboot,
@@ -382,13 +404,20 @@ mod tests {
         let inhibited = prepared(vec![RebootReason::SwitchInhibitor("dbus".into())], true);
         assert_eq!(inhibited.actions(), [Boot]);
         assert!(Impact::Offline("x".into()).actions().is_empty());
+
+        let mut pending = prepared(vec![RebootReason::KernelParams], false);
+        pending.pending = true;
+        assert_eq!(pending.class(), Class::RebootPending);
+        assert_eq!(pending.actions(), [Reboot]);
+        pending.local = true;
+        assert!(pending.actions().is_empty());
     }
 
     #[test]
     fn policy_shape() {
         let policy: Policy = serde_json::from_str(
             r#"{
-              "hooks": { "pre": [ { "exe": "/nix/store/x-lock/bin/lock", "drvs": [ "/nix/store/x-lock.drv" ] } ] },
+              "hooks": { "pre": [ { "exe": "/nix/store/x-lock/bin/lock", "installables": [ "/nix/store/x-lock.drv^out" ] } ] },
               "groups": { "nodes": { "members": [ "node-a", "node-b" ], "timeouts": { "rebootUp": 900 } } },
               "hosts": { "builder-a": { "criticalUnits": [ "buildkit.service" ] } },
               "after": { "web-a": [ "nodes" ] }
@@ -398,7 +427,10 @@ mod tests {
         let group = &policy.groups["nodes"];
         assert_eq!(group.concurrency, 1);
         assert_eq!(group.timeouts.reboot_up, Some(900));
-        assert_eq!(policy.hooks.pre[0].drvs, ["/nix/store/x-lock.drv"]);
+        assert_eq!(
+            policy.hooks.pre[0].installables,
+            ["/nix/store/x-lock.drv^out"]
+        );
         assert!(serde_json::from_str::<Policy>(r#"{ "group": {} }"#).is_err());
     }
 }
