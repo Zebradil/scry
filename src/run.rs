@@ -1,9 +1,11 @@
 //! The run (spec 4, 6.3): evaluate the selected configurations, build them, fetch each one in
-//! its own task, and render the report. The base worktree, the out-links and the seam's SSH
-//! masters are released when the run ends, also on an error or Ctrl-C.
+//! its own task, and render the report. With `--apply` (spec 15.2) it also reads the policy,
+//! prepares each configuration once its review has ended, asks the approval TUI which hosts to
+//! activate, and executes them. The base worktree, the out-links and the seam's SSH masters are
+//! released when the run ends, also on an error or Ctrl-C.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -13,10 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::apply::impact::{self, Start};
+use crate::apply::progress::Progress;
+use crate::apply::types::{Event, Impact, Policy};
+use crate::apply::{execute, policy, prepare};
 use crate::cli::{Cli, ColmenaArgs, Command, CommonArgs, FlakeArgs, Format};
 use crate::exec::process::Process;
 use crate::exec::{Exec, ExecError};
@@ -61,6 +68,8 @@ fn dispatch(command: &Command) -> Result<Outcome> {
     let outcome = runtime.block_on(async {
         let exec = exec_from_env()?;
         let env = Env::from_process()?;
+        let (sender, interrupts) = mpsc::unbounded_channel();
+        tokio::spawn(signals(sender));
         // Not locked: the viewer writes to stdout from its own thread.
         let mut stdout = std::io::BufWriter::new(std::io::stdout());
         run(
@@ -69,7 +78,7 @@ fn dispatch(command: &Command) -> Result<Outcome> {
             &env,
             &mut stdout,
             &mut std::io::stderr(),
-            signal(),
+            interrupts,
         )
         .await
     });
@@ -87,21 +96,44 @@ pub fn exec_from_env() -> Result<Arc<dyn Exec>> {
     Ok(Arc::new(Process::from_env()?))
 }
 
-/// `SIGINT`, `SIGTERM` or `SIGHUP`, whichever comes first. Children run in their own process
-/// groups (ADR 0012), so the terminal's Ctrl-C reaches only scry, which drops its work, closes
-/// the viewer and cleans up for each of them alike (ADR 0051).
-async fn signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let wait = |kind| async move {
-        match signal(kind) {
-            Ok(mut signal) => drop(signal.recv().await),
-            Err(_) => std::future::pending().await,
+/// Sends one message per `SIGINT`, `SIGTERM` or `SIGHUP` until the run stops listening.
+/// Children run in their own process groups (ADR 0012), so the terminal's Ctrl-C reaches only
+/// scry, which drops its work, closes the viewer and cleans up for each of them alike (ADR
+/// 0051); in execution the first one stops starting hosts and the second stops waiting (spec
+/// 15.10). The listeners live as long as this task, so no signal falls between two of them.
+async fn signals(sender: mpsc::UnboundedSender<()>) {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    async fn next(signal: &mut Option<Signal>) {
+        let received = match signal {
+            Some(signal) => signal.recv().await,
+            None => None,
+        };
+        if received.is_none() {
+            std::future::pending().await
         }
-    };
-    tokio::select! {
-        () = wait(SignalKind::interrupt()) => {}
-        () = wait(SignalKind::terminate()) => {}
-        () = wait(SignalKind::hangup()) => {}
+    }
+    let [mut interrupt, mut terminate, mut hangup] = [
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+    ]
+    .map(|kind| signal(kind).ok());
+    loop {
+        tokio::select! {
+            () = next(&mut interrupt) => {}
+            () = next(&mut terminate) => {}
+            () = next(&mut hangup) => {}
+        }
+        if sender.send(()).is_err() {
+            return;
+        }
+    }
+}
+
+/// The next message on `interrupts`; never, once no sender is left.
+async fn interrupted(interrupts: &mut UnboundedReceiver<()>) {
+    if interrupts.recv().await.is_none() {
+        std::future::pending().await
     }
 }
 
@@ -114,6 +146,30 @@ pub type Viewer = fn(
     &AtomicBool,
 ) -> std::io::Result<tui::Finished>;
 
+/// The approval viewer of `--apply`: [`tui::approve`], or a stand-in in tests.
+pub type Approver = fn(
+    Report,
+    Vec<String>,
+    mpsc::UnboundedReceiver<Configuration>,
+    tui::Apply,
+    tui::Options,
+    &AtomicBool,
+) -> std::io::Result<tui::Approved>;
+
+/// Opens the execution log for `--color` and `NO_COLOR`, and returns what writes each event:
+/// [`log_to_stderr`], or a stand-in in tests.
+pub type Log = fn(crate::cli::Color, Option<&OsStr>) -> Box<dyn FnMut(&Event) + Send>;
+
+/// The execution log on stderr, with progress bars when stderr can show them (spec 15.10).
+pub fn log_to_stderr(
+    color: crate::cli::Color,
+    no_color: Option<&OsStr>,
+) -> Box<dyn FnMut(&Event) + Send> {
+    let mut progress = Progress::stderr(color, no_color);
+    // Nothing to do when stderr is gone; execution goes on.
+    Box::new(move |event| drop(progress.event(event)))
+}
+
 /// What the run reads from its surroundings, apart from the command seam.
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -125,10 +181,16 @@ pub struct Env {
     pub macos: bool,
     pub no_color: Option<OsString>,
     pub stdout_is_terminal: bool,
+    /// `--apply` needs a terminal on stdin and stdout (spec 15.1).
+    pub stdin_is_terminal: bool,
     /// The run's temporary directory goes here: out-links and the base worktree (spec 4.4, 4.5).
     pub temp_dir: PathBuf,
     /// Opened for `--format auto` when stdout is a terminal.
     pub viewer: Viewer,
+    /// Opened instead of `viewer` with `--apply`.
+    pub approver: Approver,
+    /// Where execution's events go with `--apply`.
+    pub log: Log,
 }
 
 impl Env {
@@ -139,25 +201,30 @@ impl Env {
             macos: cfg!(target_os = "macos"),
             no_color: std::env::var_os("NO_COLOR"),
             stdout_is_terminal: std::io::stdout().is_terminal(),
+            stdin_is_terminal: std::io::stdin().is_terminal(),
             temp_dir: std::env::temp_dir(),
             viewer: tui::run,
+            approver: tui::approve,
+            log: log_to_stderr,
         })
     }
 }
 
 /// Runs one comparing subcommand and writes its report to `out`, or shows it in the viewer.
-/// Warnings and the build step's output go to `err`, before the viewer opens. The run ends
-/// early when `interrupt` completes before the viewer opens or, without the viewer, before the
-/// report is complete: its commands are killed by drop and the run fails as with unfinished
-/// configurations (spec 4.7, 6.3). However it ends, the base worktree, the temporary directory
-/// and the seam's connections are released.
+/// Warnings and the build step's output go to `err`, before the viewer opens. Each message on
+/// `interrupts` is one Ctrl-C (or `SIGTERM`, `SIGHUP`). The run ends early on the first one
+/// before the viewer opens, while the viewer is open, or, without the viewer, before the report
+/// is complete: its commands are killed by drop and the run fails as with unfinished
+/// configurations (spec 4.7, 6.3). With `--apply`, execution counts them itself (spec 15.10).
+/// However it ends, the base worktree, the temporary directory and the seam's connections are
+/// released.
 pub async fn run(
     exec: Arc<dyn Exec>,
     command: &Command,
     env: &Env,
     out: &mut impl Write,
     err: &mut impl Write,
-    interrupt: impl Future<Output = ()>,
+    interrupts: UnboundedReceiver<()>,
 ) -> Result<Outcome> {
     let temp = tempfile::Builder::new()
         .prefix("scry-")
@@ -172,7 +239,7 @@ pub async fn run(
         &cleanup,
         out,
         err,
-        interrupt,
+        interrupts,
     )
     .await;
     cleanup.remove(&*exec).await;
@@ -205,32 +272,35 @@ async fn work(
     cleanup: &Cleanup,
     out: &mut impl Write,
     err: &mut impl Write,
-    interrupt: impl Future<Output = ()>,
+    mut interrupts: UnboundedReceiver<()>,
 ) -> Result<Outcome> {
-    tokio::pin!(interrupt);
-    let prepare = async {
+    if let Some(common) = command.common().filter(|_| command.apply()) {
+        check_apply(common, env)?;
+    }
+    let inventory = async {
         Ok(match command {
             Command::Colmena(args) => {
-                let (mode, plans) = colmena(exec, args, env, temp, cleanup, err).await?;
-                (&args.common, mode, plans)
+                let (mode, plans, policy) = colmena(exec, args, env, temp, cleanup, err).await?;
+                (&args.common, mode, plans, policy)
             }
             Command::Flake(args) => {
-                let (mode, plans) = flake(exec, args, env, temp, cleanup, err).await?;
-                (&args.common, mode, plans)
+                let (mode, plans, policy) = flake(exec, args, env, temp, cleanup, err).await?;
+                (&args.common, mode, plans, policy)
             }
             Command::Paths(args) => (
                 &args.common,
                 Mode::Paths,
                 vec![Plan::Fetch(paths::job(args))],
+                None,
             ),
             Command::Completions { .. } => {
                 bail!("`scry completions` prints a script, not a report")
             }
         })
     };
-    let (common, mode, plans) = tokio::select! {
-        prepared = prepare => prepared?,
-        () = &mut interrupt => bail!("interrupted"),
+    let (common, mode, plans, policy) = tokio::select! {
+        prepared = inventory => prepared?,
+        () = interrupted(&mut interrupts) => bail!("interrupted"),
     };
     let mut report = Report {
         schema_version: report::SCHEMA_VERSION,
@@ -247,20 +317,29 @@ async fn work(
         })
         .collect();
     names.sort();
-    let (sender, events) = mpsc::unbounded_channel();
-    let fetching = fetch_all(exec, plans, common, sender);
     let color = render::color_enabled(
         common.color,
         env.no_color.as_deref(),
         env.stdout_is_terminal,
     );
+    let options = tui::Options {
+        expand_churn: common.expand_churn,
+        color,
+        word_highlight: common.word_highlight,
+    };
+    if let Some(policy) = policy {
+        let review = Review {
+            header: report,
+            names,
+            plans,
+            options,
+        };
+        return apply(exec, env, common, review, policy, interrupts).await;
+    }
+    let (sender, events) = mpsc::unbounded_channel();
+    let fetching = fetch_all(exec, plans, common, sender, None);
 
     if viewer(common.format, env.stdout_is_terminal) {
-        let options = tui::Options {
-            expand_churn: common.expand_churn,
-            color,
-            word_highlight: common.word_highlight,
-        };
         let header = report.clone();
         let quit = Arc::new(AtomicBool::new(false));
         let shown = Arc::clone(&quit);
@@ -286,7 +365,7 @@ async fn work(
                     Ok(_) => fetched = true,
                     Err(error) => break error,
                 },
-                () = &mut interrupt => break anyhow!("interrupted"),
+                () = interrupted(&mut interrupts) => break anyhow!("interrupted"),
             }
         };
         quit.store(true, Ordering::Relaxed);
@@ -299,8 +378,8 @@ async fn work(
 
     drop((names, events));
     report.configurations = tokio::select! {
-        configurations = fetching => configurations?,
-        () = &mut interrupt => bail!("interrupted"),
+        fetched = fetching => fetched?.into_iter().map(|f| f.configuration).collect(),
+        () = interrupted(&mut interrupts) => bail!("interrupted"),
     };
     report.configurations.sort_by(|a, b| a.name.cmp(&b.name));
     report.shared = shared::shared(&report.configurations);
@@ -319,27 +398,205 @@ async fn work(
     Ok(Outcome::of_report(&report, false))
 }
 
+/// Apply mode's prepare step, beside each configuration's review (spec 15.3).
+#[derive(Clone)]
+struct Preparing {
+    policy: Arc<Policy>,
+    /// Each configuration's impact, sent once when its prepare has ended.
+    impacts: mpsc::UnboundedSender<(String, Impact)>,
+}
+
+/// A configuration whose review, and in apply mode prepare, has ended.
+struct Fetched {
+    configuration: Configuration,
+    /// The impact, and the machine the configuration is activated on.
+    prepared: Option<(Impact, Machine)>,
+}
+
 /// Fetches every configuration in its own task, at most `--jobs` at once, each sent on
-/// `events` as soon as it is final. In plan order.
+/// `events` as soon as it is final. With `preparing`, each one is then prepared, at most
+/// `--jobs` at once as well, and its impact sent. In plan order.
 async fn fetch_all(
     exec: &Arc<dyn Exec>,
     plans: Vec<Plan>,
     common: &CommonArgs,
     events: mpsc::UnboundedSender<Configuration>,
-) -> Result<Vec<Configuration>> {
+    preparing: Option<Preparing>,
+) -> Result<Vec<Fetched>> {
+    let fetches = Arc::new(Semaphore::new(common.jobs.get()));
+    let prepares = Arc::new(Semaphore::new(common.jobs.get()));
+    let timeout = Duration::from_secs(common.timeout);
     let tasks = plans.into_iter().map(|plan| {
-        let (exec, events) = (Arc::clone(exec), events.clone());
+        let (exec, events, preparing) = (Arc::clone(exec), events.clone(), preparing.clone());
+        let (fetches, prepares) = (Arc::clone(&fetches), Arc::clone(&prepares));
         async move {
-            let configuration = match plan {
-                Plan::Fetch(job) => fetch::configuration(&*exec, &job).await,
-                Plan::Done(configuration) => configuration,
+            let (configuration, machines) = match plan {
+                Plan::Fetch(job) => {
+                    let _permit = fetches.acquire().await.expect("never closed");
+                    let machines = (job.old.machine.clone(), job.new.machine.clone());
+                    (fetch::configuration(&*exec, &job).await, Some(machines))
+                }
+                Plan::Done(configuration) => (configuration, None),
             };
             // Text and JSON do not listen.
             let _ = events.send(configuration.clone());
-            configuration
+            let Some(preparing) = preparing else {
+                return Fetched {
+                    configuration,
+                    prepared: None,
+                };
+            };
+            // Only a fetched configuration has machines; any other ended in an error, whose
+            // impact prepare decides without a machine.
+            let (machine, new_machine) = machines.unwrap_or((Machine::Local, Machine::Local));
+            let impact = match impact::start(&configuration) {
+                // No step, so no permit: an offline host does not wait behind another's copy.
+                Start::Final(impact) => impact,
+                Start::PendingRead | Start::Steps => {
+                    let _permit = prepares.acquire().await.expect("never closed");
+                    let job = prepare::Job {
+                        review: &configuration,
+                        machine: &machine,
+                        new_machine: &new_machine,
+                        policy: &preparing.policy,
+                        timeout,
+                    };
+                    prepare::prepare(&*exec, &job).await
+                }
+            };
+            let _ = preparing
+                .impacts
+                .send((configuration.name.clone(), impact.clone()));
+            Fetched {
+                configuration,
+                prepared: Some((impact, machine)),
+            }
         }
     });
-    each(&Arc::new(Semaphore::new(common.jobs.get())), tasks).await
+    // The tasks take their own permits, so a slow prepare holds no fetch back.
+    each(&Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), tasks).await
+}
+
+/// `--apply`'s usage errors that clap cannot express (spec 15.1): `--format text` and `json`,
+/// and a missing terminal, since approval needs the TUI.
+fn check_apply(common: &CommonArgs, env: &Env) -> Result<()> {
+    if common.format != Format::Auto {
+        let format = common.format.to_possible_value().expect("not skipped");
+        return Err(UsageError(format!(
+            "the argument '--apply' cannot be used with '--format {}'",
+            format.get_name()
+        ))
+        .into());
+    }
+    if !(env.stdin_is_terminal && env.stdout_is_terminal) {
+        return Err(UsageError("--apply needs a terminal".to_owned()).into());
+    }
+    Ok(())
+}
+
+/// What the approval viewer shows of the review.
+struct Review {
+    header: Report,
+    /// The selected configurations in name order.
+    names: Vec<String>,
+    plans: Vec<Plan>,
+    options: tui::Options,
+}
+
+/// Apply mode after the build step (spec 15.2): review and prepare while the approval viewer
+/// is open, then execution of the chosen hosts with the log on stderr, once the viewer has
+/// restored the terminal. Quitting at approval exits 0; so does a run whose every chosen host
+/// was verified (spec 15.10).
+async fn apply(
+    exec: &Arc<dyn Exec>,
+    env: &Env,
+    common: &CommonArgs,
+    review: Review,
+    policy: Policy,
+    mut interrupts: UnboundedReceiver<()>,
+) -> Result<Outcome> {
+    let (sender, events) = mpsc::unbounded_channel();
+    let (prepared, impacts) = mpsc::unbounded_channel();
+    let preparing = Preparing {
+        policy: Arc::new(policy.clone()),
+        impacts: prepared,
+    };
+    let fetching = fetch_all(exec, review.plans, common, sender, Some(preparing));
+    let input = tui::Apply {
+        policy: policy.clone(),
+        jobs: common.jobs,
+        impacts,
+    };
+    let quit = Arc::new(AtomicBool::new(false));
+    let shown = Arc::clone(&quit);
+    let (open, header, names, options) =
+        (env.approver, review.header, review.names, review.options);
+    let mut approval =
+        tokio::task::spawn_blocking(move || open(header, names, events, input, options, &shown));
+    tokio::pin!(fetching);
+    let mut fetched = None;
+    // As with the viewer: a signal or a failure here tells it to quit.
+    let ended = loop {
+        tokio::select! {
+            approved = &mut approval => break Ok(approved),
+            fetched_all = &mut fetching, if fetched.is_none() => match fetched_all {
+                Ok(all) => fetched = Some(all),
+                Err(error) => break Err(error),
+            },
+            () = interrupted(&mut interrupts) => break Err(anyhow!("interrupted")),
+        }
+    };
+    let approved = match ended {
+        Ok(approved) => approved
+            .map_err(|error| anyhow!("the viewer failed: {error}"))?
+            .context("running the viewer")?,
+        Err(failure) => {
+            quit.store(true, Ordering::Relaxed);
+            let _ = tokio::time::timeout(VIEWER_GRACE, approval).await;
+            return Err(failure);
+        }
+    };
+    // Returning drops `fetching`, which kills what still reviews or prepares.
+    let Some(chosen) = approved.chosen else {
+        return Ok(Outcome::of_apply(true));
+    };
+    // Confirming needs every prepare result, so the tasks are ending.
+    let fetched = match fetched {
+        Some(fetched) => fetched,
+        None => fetching.await?,
+    };
+    let hosts = chosen
+        .iter()
+        .map(|(name, action)| {
+            let found = fetched.iter().find(|f| f.configuration.name == *name);
+            match found.map(|f| (&f.configuration.new, &f.prepared)) {
+                Some((Some(new), Some((Impact::Prepared(prepared), machine)))) => {
+                    Ok(execute::Host {
+                        name,
+                        machine,
+                        toplevel: &new.path,
+                        action: *action,
+                        prepared,
+                    })
+                }
+                _ => Err(anyhow!("{name} was chosen but is not prepared")),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut log = (env.log)(common.color, env.no_color.as_deref());
+    let (sender, mut events) = mpsc::unbounded_channel();
+    // `sender` goes with the execution, which closes `events` when it ends.
+    let executing = async move {
+        execute::execute(&**exec, &policy, &hosts, common.jobs, interrupts, &sender).await
+    };
+    let logging = async {
+        while let Some(event) = events.recv().await {
+            log(&event);
+        }
+    };
+    let (summary, ()) = tokio::join!(executing, logging);
+    Ok(Outcome::of_apply(summary.success()))
 }
 
 /// Runs each future in its own task, at most as many at once as `limit` has permits. The
@@ -369,8 +626,11 @@ where
         .collect())
 }
 
-/// `scry colmena` up to the plans: version check, revision, step 1, selection, step 2 for head
-/// and base, build step.
+/// The plans, and with `--apply` the policy.
+type Planned = (Mode, Vec<Plan>, Option<Policy>);
+
+/// `scry colmena` up to the plans: version check, revision, step 1, selection, with `--apply`
+/// the policy, step 2 for head and base, build step.
 async fn colmena(
     exec: &Arc<dyn Exec>,
     args: &ColmenaArgs,
@@ -378,9 +638,9 @@ async fn colmena(
     temp: &Path,
     cleanup: &Cleanup,
     err: &mut impl Write,
-) -> Result<(Mode, Vec<Plan>)> {
+) -> Result<Planned> {
     colmena::check(&**exec).await?;
-    colmena::check_lock(&**exec, &env.cwd).await?;
+    let flake = colmena::check_lock(&**exec, &env.cwd).await?;
     let revision = match &args.source.base {
         Some(rev) => {
             let worktree = temp.join("worktree");
@@ -409,6 +669,12 @@ async fn colmena(
     let chosen = match &args.source.on {
         Some(patterns) => select::select(&candidates, patterns, true)?,
         None => (0..nodes.len()).collect(),
+    };
+    let policy = if args.source.apply {
+        let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        Some(rollout_policy(exec, flake.as_deref(), &names, temp, err).await?)
+    } else {
+        None
     };
     let selected: Vec<Selected> = chosen
         .iter()
@@ -481,7 +747,7 @@ async fn colmena(
             Some(_) => build_revision(&**exec, &head, base.as_deref(), temp, err).await,
         }
     }
-    Ok(plans(
+    let (mode, plans) = plans(
         Source::Colmena,
         revision,
         selected,
@@ -489,11 +755,12 @@ async fn colmena(
         base,
         &args.common,
         args.source.no_build,
-    ))
+    );
+    Ok((mode, plans, policy))
 }
 
-/// `scry flake` up to the plans: `REF#name`, revision, listing, selection, one evaluation per
-/// configuration for head and base, build step.
+/// `scry flake` up to the plans: `REF#name`, revision, listing, selection, with `--apply` the
+/// policy, one evaluation per configuration for head and base, build step.
 async fn flake(
     exec: &Arc<dyn Exec>,
     args: &FlakeArgs,
@@ -501,7 +768,7 @@ async fn flake(
     temp: &Path,
     cleanup: &Cleanup,
     err: &mut impl Write,
-) -> Result<(Mode, Vec<Plan>)> {
+) -> Result<Planned> {
     let (reference, name) = flake::split(&args.reference)?;
     if name.is_some() && args.source.on.is_some() {
         return Err(UsageError(format!(
@@ -566,6 +833,13 @@ async fn flake(
             .into());
         }
         chosen
+    };
+    let policy = if args.source.apply {
+        unique_names(&entries, &chosen)?;
+        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        Some(rollout_policy(exec, Some(reference), &names, temp, err).await?)
+    } else {
+        None
     };
     for given in &args.targets {
         if !chosen.iter().any(|&i| entries[i].name == given.name) {
@@ -637,7 +911,7 @@ async fn flake(
             Some(_) => build_revision(&**exec, &head, base.as_deref(), temp, err).await,
         }
     }
-    Ok(plans(
+    let (mode, plans) = plans(
         Source::Flake,
         revision,
         selected,
@@ -645,7 +919,48 @@ async fn flake(
         base,
         &args.common,
         args.source.no_build,
-    ))
+    );
+    Ok((mode, plans, policy))
+}
+
+/// Apply mode tells hosts apart by name: prepare, approval and execution would mix up two
+/// selected configurations of one name in different sets (ADR 0150).
+fn unique_names(entries: &[flake::Entry], chosen: &[usize]) -> Result<(), UsageError> {
+    for (at, &i) in chosen.iter().enumerate() {
+        let name = &entries[i].name;
+        if let Some(&j) = chosen[at + 1..].iter().find(|&&j| entries[j].name == *name) {
+            return Err(UsageError(format!(
+                "--apply: {name} names a configuration in {} and in {}, which apply cannot \
+                 tell apart; leave it out of the selection",
+                entries[i].set.attribute(),
+                entries[j].set.attribute()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The policy of `flake` (spec 15.5), with its hooks built right after it is read, after the
+/// selection and before any evaluation or build of the toplevels; `None` (a hive without `flake.nix`) has the default
+/// policy. `names` are every configuration of the source.
+async fn rollout_policy(
+    exec: &Arc<dyn Exec>,
+    flake: Option<&str>,
+    names: &[String],
+    temp: &Path,
+    err: &mut impl Write,
+) -> Result<Policy> {
+    let Some(flake) = flake else {
+        return Ok(Policy::default());
+    };
+    // Both capture their output, and a hook may need a build.
+    let _ = writeln!(
+        err,
+        "scry: reading the rollout policy and building its hooks"
+    );
+    let policy = policy::read(&**exec, flake, names).await?;
+    policy::build(&**exec, &policy, temp).await?;
+    Ok(policy)
 }
 
 /// The files colmena and Nix look for, in their order.

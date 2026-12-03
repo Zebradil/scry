@@ -18,6 +18,7 @@ Options:
       --on <SEL>                Comma-separated patterns matched against whole names: `*` and `?` globs, `@tag` for colmena tags. A pattern that matches nothing is an error
       --base <REV>              Compare against the same configurations built from git revision REV instead of what the machines run; contacts no machine
       --no-build                Skip the build step; toplevels must already exist
+      --apply                   After the review, copy, choose in the TUI and activate the selected configurations, in the order the flake's `scryRollout` policy sets. Needs a terminal. `--jobs` also bounds prepare and the hosts activated at once outside groups
       --format <FORMAT>         `auto`: TUI when stdout is a terminal, text otherwise [default: auto] [possible values: auto, text, json]
       --color <COLOR>           `auto`: colour when stdout is a terminal and NO_COLOR is unset or empty [default: auto] [possible values: auto, always, never]
       --expand-churn            Show hash-only and version-only file groups expanded

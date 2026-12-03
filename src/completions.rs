@@ -420,6 +420,8 @@ mod tests {
             assert!(subcommands.iter().any(|s| s == name), "{subcommands:?}");
         }
         assert_eq!(fixture("scry colmena --o"), ["--on"]);
+        assert_eq!(fixture("scry flake --ap"), ["--apply"]);
+        assert!(fixture("scry paths --ap").is_empty());
         assert_eq!(fixture("scry flake --format j"), ["json"]);
         assert_eq!(fixture("scry completions f"), ["fish"]);
     }
