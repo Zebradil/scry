@@ -51,8 +51,14 @@ async fn checks(exec: &dyn Exec, host: &Host<'_>) -> Result<()> {
             bail!("{link} is {resolved}, not the planned toplevel");
         }
     }
-    if host.action == Action::Reboot && lines.next() == Some(host.prepared.boot_id.as_str()) {
-        bail!("the boot ID did not change");
+    if host.action == Action::Reboot {
+        let id = lines.next().unwrap_or_default();
+        if id.is_empty() {
+            bail!("no boot ID read on {}", host.machine);
+        }
+        if id == host.prepared.boot_id {
+            bail!("the boot ID did not change");
+        }
     }
 
     let stdout = success(
@@ -75,4 +81,49 @@ async fn checks(exec: &dyn Exec, host: &Host<'_>) -> Result<()> {
         bail!("new failed units: {}", new.join(", "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apply::types::{Prepared, Units};
+    use crate::exec::fake::{Fake, ok};
+    use crate::transport::machine::{Machine, Remote};
+
+    const NEW: &str = "/nix/store/4fz8bq3l0x9a0dvh7kcm2sb2hw5r1j6y-nixos-system-node-a-26.05.2";
+
+    /// The rest of verification is pinned by the executor's scenarios.
+    #[tokio::test]
+    async fn a_reboot_without_a_boot_id_fails() {
+        let machine = Machine::Remote(Remote {
+            target: "root@node-a".parse().unwrap(),
+            port: None,
+            ssh_options: vec![],
+        });
+        let prepared = Prepared {
+            pending: false,
+            units: Units::default(),
+            critical: Vec::new(),
+            reboot: Vec::new(),
+            facts: Vec::new(),
+            boot_id: "3f1c9a52-6b0e-4d7a-9c21-8e5f0b7a2d64".to_owned(),
+            failed_units: Vec::new(),
+            local: false,
+        };
+        let host = Host {
+            name: "node-a",
+            machine: &machine,
+            toplevel: NEW,
+            action: Action::Reboot,
+            prepared: &prepared,
+        };
+        let fake = Fake::new().rule(|_, c| {
+            (c.args.get(1).map(String::as_str) == Some(READ.text()))
+                .then(|| ok(format!("{NEW}\n{NEW}\n\n")))
+        });
+        let error = verify(&fake, &host, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "no boot ID read on root@node-a");
+    }
 }

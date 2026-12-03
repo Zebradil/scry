@@ -22,7 +22,22 @@ fn toplevel(name: &str) -> String {
     format!("/nix/store/4fz8bq3l0x9a0dvh7kcm2sb2hw5r1j6y-nixos-system-{name}-26.05.2")
 }
 
-/// A target as the fake plays it.
+/// What `systemctl reboot` does on a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reboot {
+    /// Boots the new profile.
+    New,
+    /// Boots the old system all the same, as a broken bootloader entry would.
+    IntoOld,
+    /// The host never comes back.
+    NeverBack,
+    /// Exits 0 and does nothing.
+    Ignored,
+    /// Hangs, and so does the master, without rebooting.
+    Hangs,
+}
+
+/// A target as the fake plays it; `local` stands for this machine.
 #[derive(Debug, Clone)]
 struct Target {
     profile: String,
@@ -32,20 +47,29 @@ struct Target {
     failed: Vec<String>,
     /// Units that fail once the new toplevel is active.
     breaks: Vec<String>,
+    /// sudo wants a password.
+    sudo_refuses: bool,
+    /// A garbage collection removed the toplevel since prepare.
+    collected: bool,
+    /// The profile change and the switch pass but change nothing.
+    stuck: bool,
     /// `systemd-run` fails with this stderr.
     switch_fails: Option<&'static str>,
-    /// `switch-to-configuration switch` passes but leaves the running system as it was.
-    stuck: bool,
-    /// `systemd-run` loses the connection; `systemctl show` then answers these, one per poll,
-    /// the last one for good.
+    /// `systemd-run` never returns.
+    switch_hangs: bool,
+    /// `systemd-run` loses the connection, which then refuses one more command; `systemctl
+    /// show` answers these, one per poll, the last one for good.
     dropped: Vec<&'static str>,
-    /// Commands that fail with an ssh error after `systemctl reboot`.
+    reboot: Reboot,
+    /// What `systemctl is-system-running` prints instead of `running` or `degraded`.
+    state: Option<&'static str>,
+    /// `systemctl is-system-running --wait` never returns.
+    settle_hangs: bool,
+    /// Commands that fail with an ssh error from now on.
     down: u32,
-    /// After `systemctl reboot` and every failed connection, the master hangs until reset.
+    /// Every ssh failure leaves the master hung until reset.
     hangs: bool,
     hung: bool,
-    /// Never comes back after `systemctl reboot`.
-    never_back: bool,
     gone: bool,
 }
 
@@ -58,13 +82,18 @@ impl Default for Target {
             boot_id: BOOT_ID.to_owned(),
             failed: vec!["old.service".to_owned()],
             breaks: Vec::new(),
-            switch_fails: None,
+            sudo_refuses: false,
+            collected: false,
             stuck: false,
+            switch_fails: None,
+            switch_hangs: false,
             dropped: Vec::new(),
+            reboot: Reboot::New,
+            state: None,
+            settle_hangs: false,
             down: 0,
             hangs: false,
             hung: false,
-            never_back: false,
             gone: false,
         }
     }
@@ -72,8 +101,11 @@ impl Default for Target {
 
 type Fleet = Arc<Mutex<BTreeMap<String, Target>>>;
 
-fn name_of(remote: &Remote) -> &str {
-    remote.target.as_str().trim_start_matches("root@")
+fn key(machine: &Machine) -> &str {
+    match machine {
+        Machine::Remote(remote) => remote.target.as_str().trim_start_matches("root@"),
+        Machine::Local => "local",
+    }
 }
 
 /// The fake plus what it does not cover: `reset`, which unsticks a hung master.
@@ -92,7 +124,8 @@ impl Exec for Seam {
     }
 
     fn reset<'a>(&'a self, remote: &'a Remote) -> BoxFuture<'a, ()> {
-        if let Some(target) = self.fleet.lock().unwrap().get_mut(name_of(remote)) {
+        let machine = Machine::Remote(remote.clone());
+        if let Some(target) = self.fleet.lock().unwrap().get_mut(key(&machine)) {
             target.hung = false;
         }
         Box::pin(async {})
@@ -103,31 +136,71 @@ impl Exec for Seam {
     }
 }
 
-/// Answers a command on a target from its state, and changes the state as the command would.
-fn answer(t: &mut Target, command: &Command) -> Output {
-    let unreachable = || {
-        exit(
-            255,
-            "ssh: connect to host web-a port 22: Connection refused\n",
-        )
-    };
-    if t.gone || t.down > 0 {
-        t.down = t.down.saturating_sub(1);
-        t.hung = t.hangs;
-        return unreachable();
-    }
+/// Whether `command` runs through the root wrapper, and its argv inside it.
+fn unwrap_root(command: &Command) -> (bool, Vec<&str>) {
     let root =
         command.program == "sh" && command.args.get(1).map(String::as_str) == Some(ROOT.text());
-    let argv: Vec<&str> = if root {
+    let argv = if root {
         command.args[3..].iter().map(String::as_str).collect()
     } else {
         std::iter::once(command.program.as_str())
             .chain(command.args.iter().map(String::as_str))
             .collect()
     };
+    (root, argv)
+}
+
+/// Spec 15.11: the profile change, `systemd-run` and the reboot are root steps; nothing else
+/// is.
+fn needs_root(argv: &[&str]) -> bool {
+    match argv {
+        ["sh", "-c", script, ..] => *script == SET_PROFILE.text(),
+        ["systemd-run", ..] | ["systemctl", "reboot"] => true,
+        _ => false,
+    }
+}
+
+/// Whether `command` hangs on `t`, changing `t` as it would.
+fn hangs(t: &mut Target, command: &Command) -> bool {
+    let (_, argv) = unwrap_root(command);
     match argv.as_slice() {
-        ["nix-env", "-p", PROFILE, "--set", path] => {
-            t.profile = (*path).to_owned();
+        _ if t.hung => true,
+        ["systemd-run", ..] => t.switch_hangs,
+        ["systemctl", "reboot"] if t.reboot == Reboot::Hangs => {
+            t.hung = true;
+            true
+        }
+        ["sh", "-c", script, ..] if *script == verify::SETTLE.text() => t.settle_hangs,
+        _ => false,
+    }
+}
+
+/// Answers a command on a target from its state, and changes the state as the command would.
+fn answer(t: &mut Target, command: &Command) -> Output {
+    let dropped = || exit(255, "Connection to web-a closed by remote host.\n");
+    if t.gone || t.down > 0 {
+        t.down = t.down.saturating_sub(1);
+        t.hung = t.hangs;
+        return exit(
+            255,
+            "ssh: connect to host web-a port 22: Connection refused\n",
+        );
+    }
+    let (root, argv) = unwrap_root(command);
+    assert_eq!(root, needs_root(&argv), "root for {argv:?}");
+    if root && t.sudo_refuses {
+        return exit(1, "sudo: a password is required\n");
+    }
+    match argv.as_slice() {
+        ["sh", "-c", script, "sh", PROFILE, path] if *script == SET_PROFILE.text() => {
+            if t.collected {
+                let mut output = exit(1, "");
+                output.stdout = b"::scry missing\n".to_vec();
+                return output;
+            }
+            if !t.stuck {
+                t.profile = (*path).to_owned();
+            }
             ok("")
         }
         ["systemd-run", .., action] => {
@@ -139,7 +212,9 @@ fn answer(t: &mut Target, command: &Command) -> Output {
                 t.failed.append(&mut t.breaks);
             }
             if !t.dropped.is_empty() {
-                return exit(255, "Connection to web-a closed by remote host.\n");
+                t.down = 1;
+                t.hung = t.hangs;
+                return dropped();
             }
             let mut output = ok("");
             output.stderr = format!("activating the configuration... ({action})\n").into_bytes();
@@ -154,14 +229,21 @@ fn answer(t: &mut Target, command: &Command) -> Output {
             ok(state)
         }
         ["systemctl", "reboot"] => {
-            t.booted = t.profile.clone();
-            t.current = t.profile.clone();
+            if t.reboot == Reboot::Ignored {
+                return ok("");
+            }
+            let booted = match t.reboot {
+                Reboot::IntoOld => OLD.to_owned(),
+                _ => t.profile.clone(),
+            };
+            t.booted.clone_from(&booted);
+            t.current = booted;
             t.boot_id = NEW_BOOT_ID.to_owned();
             t.failed.append(&mut t.breaks);
             t.down = 2;
             t.hung = t.hangs;
-            t.gone = t.never_back;
-            exit(255, "Connection to web-a closed by remote host.\n")
+            t.gone = t.reboot == Reboot::NeverBack;
+            dropped()
         }
         ["cat", "/proc/sys/kernel/random/boot_id"] => ok(format!("{}\n", t.boot_id)),
         ["sh", "-c", script, "sh", paths @ ..] if *script == verify::READ.text() => {
@@ -178,10 +260,10 @@ fn answer(t: &mut Target, command: &Command) -> Output {
             ok(format!("{out}{}\n", t.boot_id))
         }
         ["sh", "-c", script, "sh"] if *script == verify::SETTLE.text() => {
-            let state = if t.failed.is_empty() {
-                "running"
-            } else {
-                "degraded"
+            let state = match t.state {
+                Some(state) => state,
+                None if t.failed.is_empty() => "running",
+                None => "degraded",
             };
             let failed: String = t
                 .failed
@@ -206,20 +288,13 @@ fn seam(targets: Vec<(&str, Target)>, ctrl_c: mpsc::UnboundedSender<()>) -> Seam
     let (hung, state) = (Arc::clone(&fleet), Arc::clone(&fleet));
     let hold = ctrl_c.clone();
     let fake = Fake::new()
-        .hang(move |m, c| match m {
-            Machine::Remote(r) => hung.lock().unwrap()[name_of(r)].hung,
-            Machine::Local if c.program == "/hooks/bin/hold" => {
+        .hang(move |m, c| {
+            if c.program == "/hooks/bin/hold" {
                 hold.send(()).unwrap();
-                true
+                return true;
             }
-            Machine::Local => false,
-        })
-        .rule(move |m, c| match m {
-            Machine::Remote(r) => Some(answer(
-                state.lock().unwrap().get_mut(name_of(r)).unwrap(),
-                c,
-            )),
-            Machine::Local => None,
+            let mut fleet = hung.lock().unwrap();
+            fleet.get_mut(key(m)).is_some_and(|t| hangs(t, c))
         })
         .rule(move |m, c| {
             let name = c.program.strip_prefix("/hooks/bin/")?;
@@ -245,7 +320,8 @@ fn seam(targets: Vec<(&str, Target)>, ctrl_c: mpsc::UnboundedSender<()>) -> Seam
                 _ if name.starts_with("fail") => exit(1, "refused\n"),
                 _ => ok(""),
             })
-        });
+        })
+        .rule(move |m, c| Some(answer(state.lock().unwrap().get_mut(key(m))?, c)));
     Seam { fake, fleet }
 }
 
@@ -282,6 +358,14 @@ fn chosen(name: &str, action: Action) -> Chosen {
             local: false,
         },
     }
+}
+
+/// A host on this machine; its target in the fleet is `local`.
+fn local(name: &str, action: Action) -> Chosen {
+    let mut host = chosen(name, action);
+    host.machine = Machine::Local;
+    host.prepared.local = true;
+    host
 }
 
 fn hook(name: &str) -> Hook {
@@ -347,12 +431,28 @@ async fn run(
     execute_on(&seam, policy, chosen, jobs, interrupts).await
 }
 
+/// Every host's outcome, the run id in a reason masked as `<id>`.
 fn outcomes(summary: &Summary) -> Vec<(&str, Outcome)> {
     summary
         .hosts
         .iter()
-        .map(|(h, o)| (h.as_str(), o.clone()))
+        .map(|(h, o)| {
+            let outcome = match o {
+                Outcome::Failed(reason) => Outcome::Failed(mask_run_id(reason)),
+                other => other.clone(),
+            };
+            (h.as_str(), outcome)
+        })
         .collect()
+}
+
+fn mask_run_id(text: &str) -> String {
+    let Some((head, tail)) = text.split_once("scry-switch-") else {
+        return text.to_owned();
+    };
+    let id = tail.chars().take_while(char::is_ascii_digit).count();
+    assert_eq!(id, 14, "a YYYYmmddHHMMSS run id in {text}");
+    format!("{head}scry-switch-<id>{}", &tail[id..])
 }
 
 fn failed(reason: &str) -> Outcome {
@@ -602,7 +702,7 @@ async fn a_host_that_never_comes_back_fails_at_the_up_timeout() {
         ..Policy::default()
     };
     let target = Target {
-        never_back: true,
+        reboot: Reboot::NeverBack,
         ..Target::default()
     };
     let (summary, events) = run(
@@ -631,10 +731,12 @@ async fn a_dropped_connection_during_the_switch_polls_its_unit() {
     let running = "ActiveState=active\nResult=success\n";
     let passed = Target {
         dropped: vec![running, running, "ActiveState=inactive\nResult=success\n"],
+        hangs: true,
         ..Target::default()
     };
     let broke = Target {
         dropped: vec!["ActiveState=failed\nResult=exit-code\n"],
+        hangs: true,
         ..Target::default()
     };
     let (summary, _) = run(
@@ -653,7 +755,10 @@ async fn a_dropped_connection_during_the_switch_polls_its_unit() {
             ("web-a", Outcome::Verified),
             (
                 "web-b",
-                failed("switch-to-configuration switch failed: Result=exit-code")
+                failed(
+                    "switch-to-configuration switch failed: Result=exit-code \
+                     (unit scry-switch-<id>)"
+                )
             ),
         ]
     );
@@ -709,7 +814,10 @@ async fn an_after_chain_stops_at_a_failure() {
         [
             (
                 "cache-a",
-                failed("switch-to-configuration switch failed: Error: activation failed")
+                failed(
+                    "switch-to-configuration switch failed: Error: activation failed \
+                     (unit scry-switch-<id>)"
+                )
             ),
             ("store-a", Outcome::Verified),
             ("db-a", failed("new failed units: postgresql.service")),
@@ -1043,4 +1151,127 @@ async fn ctrl_c_between_run_level_hooks() {
     assert_eq!(names(&events), ["post ctrl-c-twice"]);
     assert_eq!(outcomes(&summary), [("web-a", Outcome::Verified)]);
     assert!(summary.failed_hooks.is_empty());
+}
+
+/// One host per failure, each on its own target: what the host ends with.
+#[tokio::test(start_paused = true)]
+async fn failures_name_their_cause() {
+    let timeouts = Timeouts {
+        activation: Some(30),
+        settle: Some(60),
+        ..Timeouts::default()
+    };
+    let policy = Policy {
+        timeouts,
+        ..Policy::default()
+    };
+    let target = |change: fn(&mut Target)| {
+        let mut target = Target::default();
+        change(&mut target);
+        target
+    };
+    let cases: Vec<(&str, Action, Target, String)> = vec![
+        (
+            "activation-a",
+            Action::Switch,
+            target(|t| t.switch_hangs = true),
+            "activation: timeout after 30 s (unit scry-switch-<id> keeps running)".to_owned(),
+        ),
+        (
+            "ignored-a",
+            Action::Reboot,
+            target(|t| t.reboot = Reboot::Ignored),
+            "rebootDown: timeout after 120 s".to_owned(),
+        ),
+        (
+            "hung-a",
+            Action::Reboot,
+            target(|t| t.reboot = Reboot::Hangs),
+            "rebootDown: timeout after 120 s (the reboot may not have been sent)".to_owned(),
+        ),
+        (
+            "settle-a",
+            Action::Switch,
+            target(|t| t.settle_hangs = true),
+            "settle: timeout after 60 s".to_owned(),
+        ),
+        (
+            "sudo-a",
+            Action::Switch,
+            target(|t| t.sudo_refuses = true),
+            "passwordless sudo required on root@sudo-a".to_owned(),
+        ),
+        (
+            "gc-a",
+            Action::Switch,
+            target(|t| t.collected = true),
+            format!("{} is not in the store on root@gc-a", toplevel("gc-a")),
+        ),
+        (
+            "old-a",
+            Action::Reboot,
+            target(|t| t.reboot = Reboot::IntoOld),
+            format!("/run/booted-system is {OLD}, not the planned toplevel"),
+        ),
+        (
+            "rescue-a",
+            Action::Switch,
+            target(|t| t.state = Some("maintenance")),
+            "the system is maintenance".to_owned(),
+        ),
+        (
+            "profile-a",
+            Action::Boot,
+            target(|t| t.stuck = true),
+            format!("{PROFILE} is {OLD}, not the planned toplevel"),
+        ),
+        // Only a switch restarts the network: a `boot` that loses its connection fails
+        // rather than taking an unknown unit's `success` for its own.
+        (
+            "drop-a",
+            Action::Boot,
+            target(|t| t.dropped = vec!["ActiveState=inactive\nResult=success\n"]),
+            "ssh root@drop-a: Connection to web-a closed by remote host. \
+             (unit scry-switch-<id>)"
+                .to_owned(),
+        ),
+    ];
+    let names: Vec<&str> = cases.iter().map(|(name, ..)| *name).collect();
+    let chosen: Vec<Chosen> = cases
+        .iter()
+        .map(|(name, action, ..)| chosen(name, *action))
+        .collect();
+    let expected: BTreeMap<&str, Outcome> = cases
+        .iter()
+        .map(|(name, _, _, reason)| (*name, failed(reason)))
+        .collect();
+    let targets = cases
+        .into_iter()
+        .map(|(name, _, target, _)| (name, target))
+        .collect();
+    let (summary, _) = run(targets, &policy, &chosen, names.len()).await;
+    let got: BTreeMap<&str, Outcome> = outcomes(&summary).into_iter().collect();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn this_machine_switches_without_ssh_and_never_reboots() {
+    let (summary, events) = run(
+        vec![("local", Target::default())],
+        &Policy::default(),
+        &[
+            local("desk-a", Action::Switch),
+            local("desk-b", Action::Reboot),
+        ],
+        4,
+    )
+    .await;
+    assert_eq!(
+        outcomes(&summary),
+        [
+            ("desk-a", Outcome::Verified),
+            ("desk-b", failed("rebooting this machine would end the run")),
+        ]
+    );
+    assert!(steps_of(&events, "desk-b").is_empty());
 }

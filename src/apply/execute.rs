@@ -20,9 +20,17 @@ use crate::apply::types::{Action, Event, Hook, Outcome, Phase, Policy, Prepared,
 use crate::apply::verify;
 use crate::exec::{BoxFuture, Command, Exec, ExecError, LineSink, Output};
 use crate::transport::machine::Machine;
+use crate::transport::script::Script;
 
 /// The system profile; `nix-env --set` points it at the planned toplevel.
 pub const PROFILE: &str = "/nix/var/nix/profiles/system";
+
+/// Points the system profile `$1` at the toplevel `$2`, or prints `::scry missing` when a
+/// garbage collection removed the toplevel since prepare copied it (spec 15.3).
+const SET_PROFILE: Script = Script::new(
+    r#"if [ ! -e "$2" ]; then echo "::scry missing"; exit 1; fi
+exec nix-env -p "$1" --set "$2""#,
+);
 
 /// The interval of every poll on a target, and the bound of each one (spec 15.8).
 const POLL: Duration = Duration::from_secs(5);
@@ -332,6 +340,10 @@ async fn procedure(ctx: Ctx<'_>, host: Host<'_>) -> Outcome {
 }
 
 async fn steps(ctx: Ctx<'_>, host: Host<'_>) -> Result<()> {
+    // Never offered (spec 15.1); refused here as well, before anything runs.
+    if host.action == Action::Reboot && *host.machine == Machine::Local {
+        bail!("rebooting this machine would end the run");
+    }
     let timeouts = policy::host_timeouts(ctx.policy, host.name);
     for hook in policy::host_hooks(ctx.policy, host.name, Phase::Pre) {
         run_hook(ctx, host, Phase::Pre, hook, seconds(timeouts.hook)).await?;
@@ -339,10 +351,17 @@ async fn steps(ctx: Ctx<'_>, host: Host<'_>) -> Result<()> {
     if !host.prepared.pending {
         let activation = seconds(timeouts.activation);
         ctx.step(host.name, Step::SetProfile);
-        let set = Command::new("nix-env", ["-p", PROFILE, "--set", host.toplevel]);
-        bounded("activation", activation, root(ctx.exec, host.machine, set)).await??;
+        bounded("activation", activation, set_profile(ctx.exec, host)).await??;
         ctx.step(host.name, Step::Activate(host.action));
-        bounded("activation", activation, activate(ctx, host)).await??;
+        tokio::time::timeout(activation, activate(ctx, host))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "activation: timeout after {} s (unit {} keeps running)",
+                    activation.as_secs(),
+                    ctx.unit
+                )
+            })??;
     }
     if host.action == Action::Reboot {
         reboot(ctx, host, &timeouts).await?;
@@ -419,12 +438,19 @@ async fn activate(ctx: Ctx<'_>, host: Host<'_>) -> Result<()> {
                 bail!(error);
             }
             bail!(
-                "switch-to-configuration {action} failed: {}",
-                last_line(&output)
+                "switch-to-configuration {action} failed: {} (unit {})",
+                last_line(&output),
+                ctx.unit
             )
         }
-        // A network restart dropped the connection; the switch runs on in its unit.
-        Err(ExecError::Ssh { .. }) => wait_for_unit(ctx, host).await,
+        // A network restart dropped the connection; the switch runs on in its unit. Only a
+        // switch restarts the network, and only a switch is then verified by what runs, which
+        // tells a unit that never started from one collected after success: both read
+        // `Result=success`.
+        Err(ExecError::Ssh { .. }) if host.action == Action::Switch => {
+            wait_for_unit(ctx, host).await
+        }
+        Err(error @ ExecError::Ssh { .. }) => bail!("{error} (unit {})", ctx.unit),
         Err(error) => Err(error.into()),
     }
 }
@@ -456,7 +482,10 @@ async fn wait_for_unit(ctx: Ctx<'_>, host: Host<'_>) -> Result<()> {
                     if result == "success" {
                         return Ok(());
                     }
-                    bail!("switch-to-configuration {action} failed: Result={result}");
+                    bail!(
+                        "switch-to-configuration {action} failed: Result={result} (unit {})",
+                        ctx.unit
+                    );
                 }
             }
             _ => reset(ctx.exec, host.machine).await,
@@ -470,12 +499,19 @@ async fn wait_for_unit(ctx: Ctx<'_>, host: Host<'_>) -> Result<()> {
 async fn reboot(ctx: Ctx<'_>, host: Host<'_>, timeouts: &Timeouts) -> Result<()> {
     ctx.step(host.name, Step::Reboot);
     let command = as_root(Command::new("systemctl", ["reboot"]));
-    match tokio::time::timeout(POLL, ctx.exec.run(host.machine, command)).await {
-        // The connection drops, or hangs, as the host goes down: sent. A reboot that was not
-        // sent after all shows in the wait for the host to go down.
-        Err(_) | Ok(Err(ExecError::Ssh { .. })) => {}
-        Ok(Ok(output)) => succeeded(host.machine, "systemctl", &output)?,
+    let sent = match tokio::time::timeout(POLL, ctx.exec.run(host.machine, command)).await {
+        Ok(Ok(output)) => {
+            succeeded(host.machine, "systemctl", &output)?;
+            true
+        }
+        // The connection drops, or hangs, as the host goes down; or it failed before the
+        // reboot was sent, which the wait for the host to go down tells.
+        Err(_) | Ok(Err(ExecError::Ssh { .. })) => false,
         Ok(Err(error)) => return Err(error.into()),
+    };
+    if !sent {
+        // A hung master would fail every poll, which reads as down.
+        reset(ctx.exec, host.machine).await;
     }
     let old = host.prepared.boot_id.as_str();
     ctx.step(host.name, Step::WaitDown);
@@ -486,7 +522,15 @@ async fn reboot(ctx: Ctx<'_>, host: Host<'_>, timeouts: &Timeouts) -> Result<()>
             tokio::time::sleep(POLL).await;
         }
     };
-    bounded("rebootDown", seconds(timeouts.reboot_down), down).await?;
+    let limit = seconds(timeouts.reboot_down);
+    tokio::time::timeout(limit, down).await.map_err(|_| {
+        let unsure = if sent {
+            ""
+        } else {
+            " (the reboot may not have been sent)"
+        };
+        anyhow!("rebootDown: timeout after {} s{unsure}", limit.as_secs())
+    })?;
     // The master died with the old boot, or hangs on its dead connection (ADR 0010).
     reset(ctx.exec, host.machine).await;
     ctx.step(host.name, Step::WaitUp);
@@ -514,11 +558,14 @@ async fn boot_id(exec: &dyn Exec, machine: &Machine) -> Option<String> {
     (output.success() && !id.is_empty()).then_some(id)
 }
 
-/// Runs `command` as a root step that must succeed.
-async fn root(exec: &dyn Exec, machine: &Machine, command: Command) -> Result<()> {
-    let program = command.program.clone();
-    let output = exec.run(machine, as_root(command)).await?;
-    succeeded(machine, &program, &output)
+/// `nix-env --set` of the system profile, as root.
+async fn set_profile(exec: &dyn Exec, host: Host<'_>) -> Result<()> {
+    let command = as_root(SET_PROFILE.command([PROFILE, host.toplevel]));
+    let output = exec.run(host.machine, command).await?;
+    if !output.success() && output.stdout.starts_with(b"::scry missing") {
+        bail!("{} is not in the store on {}", host.toplevel, host.machine);
+    }
+    succeeded(host.machine, "nix-env", &output)
 }
 
 fn succeeded(machine: &Machine, program: &str, output: &Output) -> Result<()> {
@@ -586,16 +633,10 @@ fn seconds(timeout: Option<u64>) -> Duration {
     Duration::from_secs(timeout.unwrap_or_default())
 }
 
-/// The local time as `YYYYmmddHHMMSS`, read through `localtime_r` since std has no time zones;
-/// the seconds since the epoch when it cannot be read.
+/// The local time as `YYYYmmddHHMMSS`; the seconds since the epoch, still unique per run,
+/// when the local time cannot be read.
 fn run_id() -> String {
-    // SAFETY: `time` with a null pointer only returns; `localtime_r` writes into `tm` only.
-    let tm = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        (!libc::localtime_r(&now, &mut tm).is_null()).then_some(tm)
-    };
-    match tm {
+    match crate::apply::progress::local_time() {
         Some(tm) => format!(
             "{:04}{:02}{:02}{:02}{:02}{:02}",
             tm.tm_year + 1900,
