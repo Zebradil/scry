@@ -44,6 +44,16 @@ impl Outcome {
         }
     }
 
+    /// An apply run (spec 15.10): 0 when every chosen host was verified or the operator quit at
+    /// approval, else 1. `--exit-code` cannot be given with `--apply`.
+    pub fn of_apply(success: bool) -> Self {
+        if success {
+            Self::NoChanges
+        } else {
+            Self::Failed
+        }
+    }
+
     /// `diff_style`: `--exit-code` was given.
     pub fn exit_code(self, diff_style: bool) -> u8 {
         match (self, diff_style) {

@@ -54,6 +54,15 @@ impl Command {
             Self::Completions { .. } => None,
         }
     }
+
+    /// `--apply` was given (spec 15.1).
+    pub fn apply(&self) -> bool {
+        match self {
+            Self::Colmena(args) => args.source.apply,
+            Self::Flake(args) => args.source.apply,
+            Self::Paths(_) | Self::Completions { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -111,6 +120,10 @@ pub struct SourceArgs {
     /// Skip the build step; toplevels must already exist
     #[arg(long)]
     pub no_build: bool,
+    /// After the review, copy, choose in the TUI and activate the selected configurations, in
+    /// the order the flake's `scryRollout` policy sets. Needs a terminal
+    #[arg(long, conflicts_with_all = ["base", "exit_code"])]
+    pub apply: bool,
 }
 
 #[derive(Debug, Args)]
@@ -291,6 +304,9 @@ mod tests {
             &["colmena", "--build-on-target", "--base", "main"],
             &["flake", "--build-on-target"],
             &["completions", "powershell"],
+            &["colmena", "--apply", "--base", "main"],
+            &["flake", "--apply", "--exit-code"],
+            &["paths", "--apply", "/a", "/b"],
         ] {
             let err = parse(args).expect_err(&format!("{args:?}"));
             assert_eq!(err.exit_code(), 2, "{args:?}: {err}");

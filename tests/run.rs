@@ -23,8 +23,8 @@ use scry::source::colmena::IN_DIR;
 use scry::transport::machine::{Machine, Remote};
 use scry::tui::{self, Finished};
 use tempfile::TempDir;
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 const BASE: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
 const HEAD: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a098f7e6d5";
@@ -60,8 +60,11 @@ fn env(temp: &TempDir) -> Env {
         macos: false,
         no_color: None,
         stdout_is_terminal: false,
+        stdin_is_terminal: false,
         temp_dir: temp.path().to_owned(),
         viewer: scry::tui::run,
+        approver: scry::tui::approve,
+        log: run::log_to_stderr,
     }
 }
 
@@ -77,15 +80,23 @@ async fn scry_until(
 ) -> Ran {
     let cli = Cli::try_parse_from(std::iter::once("scry").chain(args.iter().copied())).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let result = run::run(
-        Arc::new(fake),
-        &cli.command,
-        &env,
-        &mut out,
-        &mut err,
-        interrupt,
-    )
-    .await;
+    let (sender, interrupts) = mpsc::unbounded_channel();
+    let interrupt = async move {
+        interrupt.await;
+        let _ = sender.send(());
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        result = run::run(
+            Arc::new(fake),
+            &cli.command,
+            &env,
+            &mut out,
+            &mut err,
+            interrupts,
+        ) => result,
+        () = interrupt => unreachable!("never ends"),
+    };
     Ran {
         stdout: String::from_utf8(out).unwrap(),
         stderr: String::from_utf8(err).unwrap(),
@@ -949,7 +960,7 @@ async fn revision_mode_with_no_source_at_base() {
             &env(&temp),
             &mut out,
             &mut err,
-            std::future::pending(),
+            mpsc::unbounded_channel().1,
         )
         .await
         .unwrap();
