@@ -249,18 +249,22 @@ impl<W: Write> Progress<W> {
     }
 }
 
-/// The local time of day, read through `localtime_r` since std has no time zones;
-/// `--:--:--` when it cannot be read.
+/// The local time of day, `--:--:--` when it cannot be read.
 pub fn local_clock() -> String {
+    match local_time() {
+        Some(tm) => format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
+        None => "--:--:--".into(),
+    }
+}
+
+/// The local time, read through `localtime_r` since std has no time zones; `None` when it
+/// cannot be read.
+pub(crate) fn local_time() -> Option<libc::tm> {
     // SAFETY: `time` with a null pointer only returns; `localtime_r` writes into `tm` only.
-    let tm = unsafe {
+    unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         (!libc::localtime_r(&now, &mut tm).is_null()).then_some(tm)
-    };
-    match tm {
-        Some(tm) => format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
-        None => "--:--:--".into(),
     }
 }
 
