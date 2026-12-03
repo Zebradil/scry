@@ -367,7 +367,7 @@ pub enum Outcome {
     Blocked {
         by: String,
     },
-    /// Cut off by the second Ctrl-C.
+    /// Cut off by the second Ctrl-C, or never started because of the first.
     Interrupted,
 }
 

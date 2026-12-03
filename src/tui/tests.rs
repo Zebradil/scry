@@ -1,8 +1,10 @@
 //! The viewer driven through its state, without a terminal (spec 11), and render snapshots of
 //! representative screens on `TestBackend`.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -11,8 +13,13 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::app::{App, Focus, KeyCode, KeyEvent};
+use super::approval::{self, Approval};
 use super::terminal::{Guard, finish, lock};
 use super::{Options, draw, osc52};
+use crate::apply::types::{
+    Action, Fact, Impact, Lane, Policy, Prepared, Preview, RebootReason, Stage, Units,
+};
+use crate::render::view::Color;
 use crate::report::{
     Boot, ChurnClass, ClosureKind, Configuration, FileChange, FileStatus, FileType, Files, Hunk,
     Line, LineOp, LinkChange, Mode, PackageChange, PackageChangeKind, Packages, Rebuilt,
@@ -1180,4 +1187,518 @@ fn inspect_in_all_opens_the_change_of_the_row() {
         assert!(!text.iter().any(|l| l == other), "{text:?}");
         press(&mut app, "\x1b");
     }
+}
+
+// Apply mode (spec 15.7).
+
+fn prepared(reboot: Vec<RebootReason>) -> Prepared {
+    Prepared {
+        pending: false,
+        units: Units::default(),
+        critical: vec![],
+        reboot,
+        facts: vec![],
+        boot_id: "boot-1".into(),
+        failed_units: vec![],
+        local: false,
+    }
+}
+
+/// The impacts of [`rollout`]'s hosts, in name order.
+fn impacts() -> Vec<(&'static str, Impact)> {
+    let mut web_a = prepared(vec![]);
+    web_a.units.stop = vec!["old.service".into()];
+    web_a.units.restart = vec!["sshd.service".into(), "app.service".into()];
+    web_a.units.start = vec!["new.service".into()];
+    web_a.critical = vec!["sshd.service".into()];
+    web_a.facts = vec![Fact {
+        hook: "check-load".into(),
+        text: "3 builds running".into(),
+    }];
+    let mut node_b = prepared(vec![RebootReason::KernelParams]);
+    node_b.pending = true;
+    vec![
+        ("builder-a", Impact::Prepared(Box::new(prepared(vec![])))),
+        (
+            "db-a",
+            Impact::Offline(
+                "ssh root@db-a: connect to host db-a port 22: Connection refused".into(),
+            ),
+        ),
+        (
+            "node-a",
+            Impact::Prepared(Box::new(prepared(vec![
+                RebootReason::Kernel,
+                RebootReason::Systemd,
+            ]))),
+        ),
+        ("node-b", Impact::Prepared(Box::new(node_b))),
+        ("web-a", Impact::Prepared(Box::new(web_a))),
+        ("web-b", Impact::Unchanged),
+        ("web-c", Impact::Prepared(Box::new(prepared(vec![])))),
+    ]
+}
+
+/// The example of spec 15.7: a group rolled one node at a time, then the web host; web-c on
+/// its own lane.
+fn rollout(prepare: bool) -> App {
+    let policy: Policy = serde_json::from_str(
+        r#"{
+          "groups": { "nodes": { "members": [ "node-a", "node-b" ] } },
+          "after": { "web-a": [ "nodes", "builder-a" ] }
+        }"#,
+    )
+    .unwrap();
+    let names: Vec<String> = impacts().iter().map(|(n, _)| n.to_string()).collect();
+    let mut app = App::new(Mode::Deployed, names, Options::default());
+    app.approval = Some(Approval::new(policy, NonZeroUsize::new(4).unwrap()));
+    app.resize(120, 30);
+    for (name, _) in impacts() {
+        let c = match name {
+            "db-a" => db_a(),
+            "web-a" => web_a(),
+            name => Configuration {
+                name: name.into(),
+                ..web_b()
+            },
+        };
+        app.arrive(c);
+    }
+    if prepare {
+        for (name, impact) in impacts() {
+            app.prepared(name.into(), impact);
+        }
+    }
+    app
+}
+
+fn apply_statuses(app: &App) -> Vec<String> {
+    app.list()
+        .iter()
+        .map(|r| {
+            let status: String = r.status.iter().map(|s| s.text.as_str()).collect();
+            format!("{:1} {}{} {status}", r.index, r.checkbox, r.name)
+        })
+        .collect()
+}
+
+fn summary(app: &App) -> String {
+    app.approval.as_ref().unwrap().summary()
+}
+
+fn select(app: &mut App, name: &str) {
+    let i = app.names.iter().position(|n| n == name).unwrap();
+    press(app, &(i + 1).to_string());
+}
+
+#[test]
+fn apply_list_shows_checkboxes_and_impacts() {
+    let mut app = rollout(false);
+    assert_eq!(apply_statuses(&app)[1], "1     builder-a preparing…");
+    app.prepared("db-a".into(), impacts().remove(1).1);
+    assert_eq!(apply_statuses(&app)[2], "2     db-a offline");
+    let mut app = rollout(true);
+    assert_eq!(
+        apply_statuses(&app),
+        [
+            "      All 3 shared",
+            "1 [x] builder-a config only",
+            "2     db-a offline",
+            "3 [x] node-a reboot          kernel, systemd",
+            "4 [x] node-b reboot pending  kernel-params",
+            "5 [x] web-a restarts        4 units (sshd.service)",
+            "6     web-b unchanged",
+            "7 [x] web-c config only",
+        ]
+    );
+    let row = &app.list()[5];
+    assert_eq!(row.status[4].text, "sshd.service");
+    assert_eq!(row.status[4].style.color, Some(Color::Red), "critical");
+    select(&mut app, "web-a");
+    assert_eq!(
+        shown(&app)[..9],
+        [
+            "web-a · nixos (root@web-a)",
+            "  old /nix/store/11111111111111111111111111111111-nixos-system-web-a-25.05",
+            "  new /nix/store/99999999999999999999999999999999-nixos-system-web-a-25.11",
+            "  system 25.11",
+            "Activation  restarts",
+            "  action      switch",
+            "  stop        old.service",
+            "  restart     sshd.service, app.service",
+            "  start       new.service",
+        ]
+    );
+    assert_eq!(shown(&app)[9], "  check-load  3 builds running");
+    assert_eq!(shown(&app)[10], WEB_A[4], "the review follows");
+}
+
+#[test]
+fn space_toggles_the_checkbox_of_a_selectable_host_only() {
+    let mut app = rollout(true);
+    select(&mut app, "web-a");
+    press(&mut app, " ");
+    assert!(apply_statuses(&app)[5].starts_with("5 [ ] web-a"));
+    assert_eq!(app.focus, Focus::List, "space checks rather than focusing");
+    assert!(shown(&app).contains(&"  action      switch, unchecked".into()));
+    press(&mut app, " ");
+    assert!(apply_statuses(&app)[5].starts_with("5 [x] web-a"));
+    for name in ["db-a", "web-b"] {
+        select(&mut app, name);
+        let before = apply_statuses(&app);
+        press(&mut app, " ");
+        assert_eq!(apply_statuses(&app), before, "{name} cannot be selected");
+    }
+    // In the detail pane, space folds as in review mode.
+    select(&mut app, "web-a");
+    press(&mut app, "\t");
+    app.views[app.selected].cursor = 11;
+    assert_eq!(cursor_text(&app), "2 changed");
+    press(&mut app, " ");
+    assert!(!shown(&app).iter().any(|r| r.contains("[U] openssl")));
+    assert!(apply_statuses(&app)[5].starts_with("5 [x] web-a"));
+}
+
+#[test]
+fn o_cycles_the_offered_actions() {
+    let mut app = rollout(true);
+    select(&mut app, "node-a");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        press(&mut app, "o");
+        seen.push(app.notice.clone().unwrap());
+    }
+    assert_eq!(
+        seen,
+        [
+            "node-a: boot",
+            "node-a: switch",
+            "node-a: reboot",
+            "node-a: boot"
+        ]
+    );
+    assert!(shown(&app).contains(&"  action   boot".into()));
+    select(&mut app, "node-b");
+    press(&mut app, "o");
+    assert_eq!(app.notice.as_deref(), Some("node-b: reboot"), "only reboot");
+    select(&mut app, "db-a");
+    press(&mut app, "o");
+    assert_eq!(app.notice, None);
+}
+
+#[test]
+fn the_preview_follows_the_checkboxes_and_actions() {
+    let mut app = rollout(true);
+    assert_eq!(
+        summary(&app),
+        "apply 5 hosts (2 reboot): (node-a → node-b + builder-a) → web-a ‖ web-c"
+    );
+    select(&mut app, "node-b");
+    press(&mut app, " ");
+    assert_eq!(
+        summary(&app),
+        "apply 4 hosts (1 reboot): (node-a + builder-a) → web-a ‖ web-c"
+    );
+    select(&mut app, "node-a");
+    press(&mut app, "o");
+    assert_eq!(
+        summary(&app),
+        "apply 4 hosts: (node-a + builder-a) → web-a ‖ web-c"
+    );
+    for name in ["builder-a", "node-a", "web-a"] {
+        select(&mut app, name);
+        press(&mut app, " ");
+    }
+    assert_eq!(summary(&app), "apply 1 host: web-c");
+    select(&mut app, "web-c");
+    press(&mut app, " ");
+    assert_eq!(summary(&app), "apply 0 hosts");
+}
+
+#[test]
+fn preview_stages_of_a_concurrent_group_read_as_a_list() {
+    let stage = |group: Option<&str>, hosts: &[&str], concurrency| Stage {
+        group: group.map(String::from),
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        concurrency,
+    };
+    let preview = Preview {
+        lanes: vec![
+            Lane {
+                layers: vec![
+                    vec![stage(Some("nodes"), &["node-a", "node-b"], 2)],
+                    vec![stage(None, &["web-a"], 4)],
+                ],
+            },
+            Lane {
+                layers: vec![vec![stage(None, &["web-b", "web-c"], 1)]],
+            },
+        ],
+    };
+    assert_eq!(
+        approval::preview_line(&preview),
+        "node-a, node-b → web-a ‖ web-b, web-c"
+    );
+}
+
+#[test]
+fn a_waits_for_every_prepare_then_needs_a_second_a() {
+    let mut app = rollout(false);
+    let mut all = impacts();
+    let (last, impact) = all.pop().unwrap();
+    for (name, impact) in all {
+        app.prepared(name.into(), impact);
+    }
+    press(&mut app, "a");
+    assert_eq!(app.notice.as_deref(), Some("still preparing"));
+    app.prepared(last.into(), impact);
+    press(&mut app, "a");
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("press a again to apply, any other key cancels")
+    );
+    let selected = app.selected;
+    press(&mut app, "j");
+    assert_eq!(
+        app.selected, selected,
+        "the cancelling key does nothing else"
+    );
+    assert_eq!(app.notice, None);
+    press(&mut app, "aa");
+    assert!(!app.quit, "an `a` right after the arming one re-arms");
+    assert_eq!(app.notice.as_deref(), Some(approval::ARMED));
+    backdate_arm(&mut app);
+    press(&mut app, "a");
+    assert!(app.quit);
+    let approval = app.approval.as_ref().unwrap();
+    assert!(approval.confirmed);
+    assert_eq!(
+        approval.chosen(),
+        [
+            ("builder-a".to_owned(), Action::Switch),
+            ("node-a".to_owned(), Action::Reboot),
+            ("node-b".to_owned(), Action::Reboot),
+            ("web-a".to_owned(), Action::Switch),
+            ("web-c".to_owned(), Action::Switch),
+        ]
+    );
+}
+
+#[test]
+fn a_with_nothing_checked_has_nothing_to_apply() {
+    let names = vec!["web-b".to_owned()];
+    let mut app = App::new(Mode::Deployed, names, Options::default());
+    app.approval = Some(Approval::new(Policy::default(), NonZeroUsize::MIN));
+    app.arrive(web_b());
+    app.prepared("web-b".into(), Impact::Unchanged);
+    press(&mut app, "a");
+    assert_eq!(app.notice.as_deref(), Some("nothing to apply"));
+    press(&mut app, "a");
+    assert!(!app.quit);
+}
+
+#[test]
+fn review_mode_ignores_the_apply_keys() {
+    let mut app = fleet(vec![web_a(), web_b(), db_a()]);
+    press(&mut app, "2oa");
+    assert_eq!((app.notice.as_ref(), app.quit), (None, false));
+    assert!(app.list().iter().all(|r| r.checkbox.is_empty()));
+    press(&mut app, " ");
+    assert_eq!(app.focus, Focus::Detail, "space focuses the detail");
+    assert_eq!(shown(&app), WEB_A);
+}
+
+#[test]
+fn screen_apply_approval() {
+    let mut app = rollout(true);
+    select(&mut app, "web-a");
+    assert_snapshot!(screen(&mut app, 120, 16));
+}
+
+/// As if the arming `a` came long enough ago for a deliberate second press.
+fn backdate_arm(app: &mut App) {
+    let approval = app.approval.as_mut().unwrap();
+    assert!(approval.armed.is_some(), "armed");
+    approval.armed = Instant::now().checked_sub(approval::CONFIRM_DELAY);
+}
+
+#[test]
+fn a_needs_every_review_as_well_as_every_prepare() {
+    let names = ["web-a", "web-b"].map(String::from).to_vec();
+    let mut app = App::new(Mode::Deployed, names, Options::default());
+    app.approval = Some(Approval::new(Policy::default(), NonZeroUsize::MIN));
+    app.arrive(web_a());
+    app.prepared("web-a".into(), Impact::Prepared(Box::new(prepared(vec![]))));
+    // The run's loop can drain a prepare result before the review it follows.
+    app.prepared("web-b".into(), Impact::Prepared(Box::new(prepared(vec![]))));
+    assert_eq!(apply_statuses(&app)[2], "2     web-b fetching…");
+    press(&mut app, "2 o");
+    assert_eq!(app.notice, None, "nothing to cycle before the review");
+    press(&mut app, "a");
+    assert_eq!(app.notice.as_deref(), Some("still preparing"));
+    app.arrive(web_b());
+    assert_eq!(apply_statuses(&app)[2], "2 [x] web-b config only");
+    press(&mut app, "a");
+    assert_eq!(app.notice.as_deref(), Some(approval::ARMED));
+}
+
+#[test]
+fn stray_and_repeated_prepare_results_change_nothing() {
+    let mut app = rollout(true);
+    let before = summary(&app);
+    app.prepared("ghost-a".into(), impacts().remove(0).1);
+    assert_eq!(summary(&app), before, "a name not selected");
+    assert!(!apply_statuses(&app).iter().any(|r| r.contains("ghost-a")));
+    select(&mut app, "web-a");
+    press(&mut app, " ");
+    press(&mut app, "a");
+    app.prepared("web-a".into(), Impact::Prepared(Box::new(prepared(vec![]))));
+    assert!(apply_statuses(&app)[5].starts_with("5 [ ] web-a restarts"));
+    backdate_arm(&mut app);
+    press(&mut app, "a");
+    let chosen = app.approval.as_ref().unwrap().chosen();
+    assert!(!chosen.iter().any(|(n, _)| n == "web-a"), "{chosen:?}");
+}
+
+#[test]
+fn ctrl_c_while_armed_quits_without_confirming() {
+    let mut app = rollout(true);
+    press(&mut app, "a");
+    ctrl(&mut app, 'c');
+    assert!(app.quit);
+    assert!(!app.approval.as_ref().unwrap().confirmed);
+}
+
+#[test]
+fn activation_block_of_each_class() {
+    let mut units = prepared(vec![]);
+    units.units.systemd_restart = true;
+    units.units.reload = vec!["sshd.service".into()];
+    units.units.start = vec!["dbus.service".into()];
+    units.critical = vec![
+        "systemd".into(),
+        "sshd.service".into(),
+        "dbus.service".into(),
+    ];
+    let mut local = prepared(vec![RebootReason::Kernel]);
+    local.pending = true;
+    local.local = true;
+    let hosts = [
+        (
+            "db-a",
+            Impact::Offline("ssh root@db-a: connection refused".into()),
+        ),
+        (
+            "fail-a",
+            Impact::PrepareFailed("`nix` failed (exit 1): copy\nsecond line".into()),
+        ),
+        (
+            "inhibit-a",
+            Impact::Prepared(Box::new(prepared(vec![
+                RebootReason::SwitchInhibitor("dbus".into()),
+                RebootReason::InitInterface,
+            ]))),
+        ),
+        ("local", Impact::Prepared(Box::new(local))),
+        ("mac-a", Impact::Unsupported(ClosureKind::NixDarwin)),
+        ("units-a", Impact::Prepared(Box::new(units))),
+    ];
+    let names: Vec<String> = hosts.iter().map(|(n, _)| n.to_string()).collect();
+    let mut app = App::new(Mode::Deployed, names, Options::default());
+    app.approval = Some(Approval::new(Policy::default(), NonZeroUsize::MIN));
+    for (name, impact) in hosts {
+        let c = match name {
+            "db-a" => db_a(),
+            name => Configuration {
+                name: name.into(),
+                ..web_b()
+            },
+        };
+        app.arrive(c);
+        app.prepared(name.into(), impact);
+    }
+    let activation = |app: &mut App, name: &str| {
+        select(app, name);
+        let rows = app.rows();
+        let at = rows
+            .iter()
+            .position(|r| r.text().starts_with("Activation"))
+            .unwrap();
+        let end = rows[at + 1..]
+            .iter()
+            .position(|r| !r.text().starts_with("  "))
+            .map_or(rows.len(), |n| at + 1 + n);
+        rows[at..end].iter().map(|r| r.text()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        activation(&mut app, "db-a"),
+        ["Activation  offline", "  ssh root@db-a: connection refused"]
+    );
+    assert_eq!(
+        activation(&mut app, "fail-a"),
+        [
+            "Activation  prepare failed",
+            "  `nix` failed (exit 1): copy",
+            "  second line"
+        ]
+    );
+    assert_eq!(
+        activation(&mut app, "inhibit-a"),
+        [
+            "Activation  reboot",
+            "  action   reboot",
+            "  reasons  switch-inhibitors (dbus), init-interface-version",
+        ]
+    );
+    press(&mut app, "o");
+    assert_eq!(app.notice.as_deref(), Some("inhibit-a: boot"), "no switch");
+    press(&mut app, "o");
+    assert_eq!(app.notice.as_deref(), Some("inhibit-a: reboot"));
+    assert_eq!(
+        activation(&mut app, "local"),
+        ["Activation  reboot pending", "  reasons  kernel"]
+    );
+    assert_eq!(
+        activation(&mut app, "mac-a"),
+        ["Activation  apply unsupported"]
+    );
+    assert_eq!(
+        activation(&mut app, "units-a"),
+        [
+            "Activation  restarts",
+            "  action   switch",
+            "  restart  systemd",
+            "  reload   sshd.service",
+            "  start    dbus.service",
+        ]
+    );
+    let rows = app.rows();
+    let red = |text: &str| {
+        rows.iter()
+            .flat_map(|r| r.spans.iter())
+            .find(|s| s.text == text)
+            .unwrap()
+            .style
+            .color
+            == Some(Color::Red)
+    };
+    assert!(red("systemd"), "a systemd restart is critical");
+    assert!(
+        !red("sshd.service") && !red("dbus.service"),
+        "reload, start"
+    );
+    let list = apply_statuses(&app);
+    for (row, name) in [(1, "db-a"), (2, "fail-a"), (4, "local"), (5, "mac-a")] {
+        assert!(
+            list[row].starts_with(&format!("{row}     {name}")),
+            "{list:?}"
+        );
+    }
+    assert_eq!(
+        list[6],
+        "6 [x] units-a restarts           3 units (systemd, sshd.service, dbus.service)"
+    );
+    // The filter keeps the block's rows, as every text row.
+    press(&mut app, "/nothing-matches\n");
+    assert_eq!(activation(&mut app, "units-a").len(), 5);
 }
