@@ -305,8 +305,16 @@ impl App {
             return vec![span("fetching…", DIM)];
         };
         if let Some(approval) = &self.approval {
+            // The detail column lines up after the widest class shown.
+            let width = self
+                .names
+                .iter()
+                .filter_map(|n| approval.host(n))
+                .map(|h| approval::class_name(h.impact.class()).width())
+                .max()
+                .unwrap_or(0);
             return match approval.host(&c.name) {
-                Some(host) => approval::status(&host.impact),
+                Some(host) => approval::status(&host.impact, width),
                 None => vec![span("preparing…", DIM)],
             };
         }

@@ -7,6 +7,8 @@ use std::num::NonZeroUsize;
 
 use crate::apply::schedule::Schedule;
 use crate::apply::types::{Action, Class, Impact, Policy, Prepared, Preview, RebootReason, Stage};
+use unicode_width::UnicodeWidthStr;
+
 use crate::render::view::{self, Color, Kind, Node, Span, Style};
 
 pub struct Approval {
@@ -120,7 +122,13 @@ pub fn preview_line(preview: &Preview) -> String {
     preview
         .lanes
         .iter()
-        .map(|lane| lane.layers.iter().map(layer).collect::<Vec<_>>().join(" → "))
+        .map(|lane| {
+            lane.layers
+                .iter()
+                .map(layer)
+                .collect::<Vec<_>>()
+                .join(" → ")
+        })
         .collect::<Vec<_>>()
         .join(" ‖ ")
 }
@@ -134,97 +142,130 @@ pub fn checkbox(host: Option<&Host>) -> &'static str {
     }
 }
 
-/// The list's status column once prepare has ended: the class, then the reboot reasons or the
-/// unit count with the critical units (spec 15.7).
-pub fn status(impact: &Impact) -> Vec<Span> {
+/// The class as the list and the Activation block name it.
+pub fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Unchanged => "unchanged",
+        Class::ConfigOnly => "config only",
+        Class::Restarts => "restarts",
+        Class::Reboot => "reboot",
+        Class::RebootPending => "reboot pending",
+        Class::Offline => "offline",
+        Class::PrepareFailed => "prepare failed",
+        Class::Unsupported => "apply unsupported",
+    }
+}
+
+/// The list's status column once prepare has ended: the class, padded to `width`, then the
+/// reboot reasons or the unit count with the critical units (spec 15.7).
+pub fn status(impact: &Impact, width: usize) -> Vec<Span> {
     let mut spans = vec![class(impact.class())];
+    let mut detail = Vec::new();
     if let Impact::Prepared(p) = impact {
         if !p.reboot.is_empty() {
-            spans.push(plain(format!(" {}", reasons(&p.reboot))));
+            detail.push(plain(reasons(&p.reboot)));
         } else if !p.pending && !p.units.is_empty() {
             let n = units(p).len();
             let s = if n == 1 { "" } else { "s" };
-            spans.push(plain(format!(" {n} unit{s}")));
+            detail.push(plain(format!("{n} unit{s}")));
             if !p.critical.is_empty() {
-                spans.push(plain(" ("));
-                spans.push(span(p.critical.join(", "), RED));
-                spans.push(plain(")"));
+                detail.push(plain(" ("));
+                detail.push(span(p.critical.join(", "), RED));
+                detail.push(plain(")"));
             }
         }
+    }
+    if !detail.is_empty() {
+        let pad = width.saturating_sub(spans[0].text.width());
+        spans.push(plain(format!("{:pad$}  ", "")));
+        spans.extend(detail);
     }
     spans
 }
 
-/// The Activation block of the detail pane (spec 15.7), `preparing…` while preparing.
+/// The Activation block of the detail pane (spec 15.7), `preparing…` while preparing: the
+/// class, then labelled rows for the action, the reboot reasons, the unit lists by verb and the
+/// facts by hook.
 pub fn activation(host: Option<&Host>) -> Node {
     let mut header = vec![span("Activation", BOLD), plain("  ")];
     let Some(host) = host else {
         header.push(span("preparing…", DIM));
-        return node(0, header, Vec::new());
+        return node(header, Vec::new());
     };
     header.push(class(host.impact.class()));
-    let mut rows = Vec::new();
+    let mut labelled: Vec<(&str, Vec<Span>)> = Vec::new();
     match &host.impact {
         Impact::Prepared(p) => {
             if let Some(action) = host.action {
-                let mut spans = vec![plain(format!("action  {}", action_name(action)))];
+                let mut spans = vec![plain(action_name(action))];
                 if !host.checked {
                     spans.push(span(", unchecked", DIM));
                 }
-                rows.push(node(2, spans, Vec::new()));
+                labelled.push(("action", spans));
             }
             if !p.reboot.is_empty() {
-                let text = format!("reboot reasons  {}", reasons(&p.reboot));
-                rows.push(node(2, vec![plain(text)], Vec::new()));
+                labelled.push(("reasons", vec![plain(reasons(&p.reboot))]));
             }
-            rows.extend(unit_rows(p));
+            labelled.extend(unit_lists(p));
             for fact in &p.facts {
                 for (i, line) in fact.text.lines().enumerate() {
-                    let text = if i == 0 {
-                        format!("{}  {line}", fact.hook)
-                    } else {
-                        format!("{:w$}  {line}", "", w = fact.hook.chars().count())
-                    };
-                    rows.push(node(2, vec![plain(text)], Vec::new()));
+                    let label = if i == 0 { fact.hook.as_str() } else { "" };
+                    labelled.push((label, vec![plain(line)]));
                 }
             }
         }
         Impact::Offline(error) | Impact::PrepareFailed(error) => {
-            rows.extend(
-                error
-                    .lines()
-                    .map(|l| node(2, vec![span(l, RED)], Vec::new())),
-            );
+            labelled.extend(error.lines().map(|l| ("", vec![span(l, RED)])));
         }
         Impact::Unchanged | Impact::Unsupported(_) => {}
     }
-    node(0, header, rows)
+    let width = labelled.iter().map(|(l, _)| l.width()).max().unwrap_or(0);
+    let rows = labelled
+        .into_iter()
+        .map(|(label, spans)| {
+            let text = if width == 0 {
+                String::new()
+            } else {
+                format!("{label}{:pad$}  ", "", pad = width - label.width())
+            };
+            let mut row = vec![plain(text)];
+            row.extend(spans);
+            Node {
+                indent: 2,
+                ..node(row, Vec::new())
+            }
+        })
+        .collect();
+    node(header, rows)
 }
 
-/// One row per verb with units, critical ones red; a systemd restart is listed as `systemd`
+/// One list per verb with units, critical ones red; a systemd restart is listed as `systemd`
 /// among the restarts.
-fn unit_rows(p: &Prepared) -> Vec<Node> {
+fn unit_lists(p: &Prepared) -> Vec<(&'static str, Vec<Span>)> {
     let systemd = p.units.systemd_restart.then(|| "systemd".to_owned());
     let lists = [
         ("stop", p.units.stop.clone()),
-        ("restart", p.units.restart.iter().cloned().chain(systemd).collect()),
+        (
+            "restart",
+            p.units.restart.iter().cloned().chain(systemd).collect(),
+        ),
         ("reload", p.units.reload.clone()),
         ("start", p.units.start.clone()),
     ];
-    let width = lists.iter().map(|(verb, _)| verb.len()).max().unwrap_or(0);
     lists
         .into_iter()
         .filter(|(_, units)| !units.is_empty())
-        .map(|(verb, units)| {
-            let mut spans = vec![plain(format!("{verb:width$}  "))];
+        .map(|(verb, units): (&'static str, Vec<String>)| {
+            let mut spans = Vec::new();
             for (i, unit) in units.iter().enumerate() {
                 if i > 0 {
                     spans.push(plain(", "));
                 }
-                let critical = p.critical.contains(unit) && verb != "reload" && verb != "start";
+                // Spec 15.4: red only where a critical unit goes down.
+                let critical = matches!(verb, "stop" | "restart") && p.critical.contains(unit);
                 spans.push(span(unit, if critical { RED } else { PLAIN }));
             }
-            node(2, spans, Vec::new())
+            (verb, spans)
         })
         .collect()
 }
@@ -267,17 +308,13 @@ pub fn action_name(action: Action) -> &'static str {
 }
 
 fn class(class: Class) -> Span {
-    let (text, style) = match class {
-        Class::Unchanged => ("unchanged", DIM),
-        Class::ConfigOnly => ("config only", PLAIN),
-        Class::Restarts => ("restarts", PLAIN),
-        Class::Reboot => ("reboot", YELLOW),
-        Class::RebootPending => ("reboot pending", YELLOW),
-        Class::Offline => ("offline", RED),
-        Class::PrepareFailed => ("prepare failed", RED),
-        Class::Unsupported => ("apply unsupported", DIM),
+    let style = match class {
+        Class::Unchanged | Class::Unsupported => DIM,
+        Class::ConfigOnly | Class::Restarts => PLAIN,
+        Class::Reboot | Class::RebootPending => YELLOW,
+        Class::Offline | Class::PrepareFailed => RED,
     };
-    span(text, style)
+    span(class_name(class), style)
 }
 
 const PLAIN: Style = Style::PLAIN;
@@ -306,9 +343,9 @@ fn plain(text: impl AsRef<str>) -> Span {
     span(text, PLAIN)
 }
 
-fn node(indent: usize, spans: Vec<Span>, children: Vec<Node>) -> Node {
+fn node(spans: Vec<Span>, children: Vec<Node>) -> Node {
     Node {
-        indent,
+        indent: 0,
         spans,
         kind: Kind::Text,
         children,
