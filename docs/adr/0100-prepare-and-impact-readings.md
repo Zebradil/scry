@@ -31,11 +31,19 @@ other line, user-unit lines included, is skipped.
 The inspection and the pending-reboot read are one script, `prepare::READ`, with a `::scry
 <name>` line before each section on stdout: the four link targets and `kernel-params` of
 `/run/booted-system` and of the compared system, the boot ID, the failed units. For the
-inspection it also reads both `switch-inhibitors` files and ends by `exec`ing the new toplevel's
+inspection it also reads `switch-inhibitors` and `init-interface-version` of
+`/run/current-system` and the new toplevel, and ends by `exec`ing the new toplevel's
 `switch-to-configuration dry-activate` with its stdout sent to stderr. So stdout holds only the
 sections, stderr holds everything `dry-activate` printed, and the exit status is
 `dry-activate`'s, in one round trip and one `sudo`. The pending-reboot read runs the same script
 without root and without `dry-activate`, `/run/current-system` in place of the new toplevel.
+
+The script uses only the commands 6.1 and 15.11 allow: a link target is read from `ls -ldn`
+output with `tree::parse_line`, as the review's listings are; `[ -L ]` and `[ -e ]` tell an
+absent entry, which is an empty section. A read that fails ends the script with `::scry failed
+<program> <status>` and its stderr, as `fetch::SCRIPT` reports failures, and fails prepare
+through `fetch::split_failure`: a silently empty section would invent or hide a reboot reason,
+and an empty failed-unit list would let verification (15.9) report old failures as new.
 
 The root wrapper of 15.11 is `prepare::as_root`, and sudo's refusal is `prepare::sudo_refused`,
 for the executor's root steps too. On this machine the wrapper runs with scry's own `PATH`, as
@@ -46,11 +54,15 @@ every local command does (ADR 0011).
 - **Offline**: the report keeps only a review error's text, so an ssh failure is recognised by
   spec 9's wording, `ssh <target>: …`, with the configuration's target. The review adds no
   context in front of it. A review `timeout` is `prepare failed` with its message.
-- **Copy or not**: the copy is skipped when the review's new side already lives on the target
-  (`Side::location` equals the target), which covers `buildOnTarget`, `--build-on-target` and a
-  configuration without a target with no further input. `nix copy` takes
+- **Copy or not**: `prepare::Job` carries the machine the review found the new side on; the
+  copy is skipped when that is the target itself (`buildOnTarget`, `--build-on-target`) or the
+  configuration has no target. Machines are compared, not location strings, since an ssh alias
+  may read `local`. The store URL brackets an IPv6 address (`ssh-ng://root@[fe80::1]`); whether
+  Nix hands it to `ssh` without the brackets is unverified. `nix copy` takes
   `--extra-experimental-features nix-command` like every other `nix` call, and its error line is
   Nix's first `error:` line, as for evaluations.
+- **sudo's refusal** counts only on a failed exit whose stderr says `sudo: a password is
+  required`.
 - **Timeouts**: `--timeout` bounds the pending-reboot read as well as the inspection; it is one
   round trip too, and a hung host would otherwise keep approval at `still preparing`. Both read
   `timeout after N s`. A hook's timeout reads `` `<name>`: timeout after N s ``; check hooks
@@ -62,7 +74,12 @@ every local command does (ADR 0011).
   go nowhere but into its fact.
 - **A failed hook's line**: the first line of stderr worth showing, as spec 9 picks it, or of
   stdout when stderr is empty, since a hook may explain itself on stdout only:
-  `` `idle` failed (exit 1): 3 builds running ``.
+  `` `idle` failed (exit 1): 3 builds running ``; `no output` when both are empty.
+- **Hook environment**: every variable of 15.6 is removed from the hook's environment before
+  its context's are added (`exec::Command::env_remove`), so a variable 15.6 leaves unset is not
+  inherited from scry's own environment.
+- **Per-host policy**: `apply::policy::{group_of, host_timeouts, host_hooks,
+  host_critical_units}` merge a host's view of the policy for prepare and the executor.
 - **Inhibitors** compare as JSON values. A file that is not a JSON object fails prepare, naming
   which one (`current` or `new`).
 - **Critical units** of a host: those in `stop`, then `restart`, each once, then `systemd` for a
@@ -78,10 +95,10 @@ every local command does (ADR 0011).
 ## Consequences
 
 - `switch-to-configuration` exits 100 before any dry-run line when the new
-  `init-interface-version` differs from the current system's, saying the configuration takes
-  effect only after a reboot. Read by 15.3 as written, that host fails prepare with the last
-  line, `won't take effect until you reboot the system.`, and cannot be selected. Unverified
-  how often a fleet meets it.
+  `init-interface-version` differs from the current system's. Spec 15.3 now reads both files:
+  when they differ, exit 100 is accepted, the host has no unit lists and gets the reboot reason
+  `InitInterface`, which withholds `switch`. Exit 100 without that difference is a failure like
+  any other.
 - Not checked on a real host (the implementing session could not use SSH): the script under
   `sudo` on NixOS, including whether `sudo` keeps the `PATH` the preamble sets (it does unless
   `secure_path` is set), and real sops-nix lines. The acceptance run checks them.
