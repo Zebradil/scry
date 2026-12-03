@@ -180,7 +180,9 @@ impl<W: Write> Progress<W> {
             .map(|(name, ..)| escape(name).width())
             .max()
             .unwrap_or(0);
-        self.emit(String::new())?;
+        if !rows.is_empty() {
+            self.emit(String::new())?;
+        }
         for (name, text, style) in rows {
             let pad = width - escape(&name).width();
             let line = render(
@@ -219,16 +221,19 @@ impl<W: Write> Progress<W> {
     }
 }
 
-/// The local time of day, read through `localtime_r` since std has no time zones.
+/// The local time of day, read through `localtime_r` since std has no time zones;
+/// `--:--:--` when it cannot be read.
 pub fn local_clock() -> String {
     // SAFETY: `time` with a null pointer only returns; `localtime_r` writes into `tm` only.
     let tm = unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        tm
+        (!libc::localtime_r(&now, &mut tm).is_null()).then_some(tm)
     };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    match tm {
+        Some(tm) => format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
+        None => "--:--:--".into(),
+    }
 }
 
 fn hook_label(phase: Phase, hook: &str) -> String {
@@ -440,6 +445,27 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("12:00:03 (run) stopping: started hosts finish\n"));
         assert!(out.ends_with("\nweb-a  interrupted\nweb-b  interrupted\n"));
+    }
+
+    #[test]
+    fn empty_run_has_no_summary() {
+        let mut out = Vec::new();
+        let mut progress = Progress::new(&mut out, false, clock());
+        progress
+            .event(&Event::Started { hosts: Vec::new() })
+            .unwrap();
+        progress.event(&Event::Finished).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "12:00:01 (run) apply 0 hosts\n12:00:02 (run) finished\n"
+        );
+    }
+
+    #[test]
+    fn local_clock_reads_a_time() {
+        let time = local_clock();
+        assert_eq!(time.len(), 8);
+        assert_ne!(time, "--:--:--");
     }
 
     #[test]
