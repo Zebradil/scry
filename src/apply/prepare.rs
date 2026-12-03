@@ -1,1 +1,317 @@
-//! Filled by M12; see `src/apply.rs` and spec 15.
+//! Prepare per host (spec 15.3): copy the new toplevel to its target, inspect it there as root
+//! with `dry-activate` and the boot facts, run the check hooks; or, for a host whose review
+//! found no changes, the pending-reboot read. Root steps go through [`as_root`] (spec 15.11),
+//! which the executor uses too. See ADR 0100.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+
+use crate::apply::dry_activate;
+use crate::apply::hook::{self, Context};
+use crate::apply::impact::{self, Boot, Start};
+use crate::apply::types::{Fact, Impact, Phase, Policy, Prepared, Timeouts, Units};
+use crate::exec::{Command, Exec, ExecError, Output};
+use crate::report::{Configuration, Side};
+use crate::transport::machine::Machine;
+use crate::transport::script::Script;
+use crate::transport::ssh;
+
+/// What the run hands over for one configuration whose review has ended.
+#[derive(Debug, Clone, Copy)]
+pub struct Job<'a> {
+    pub review: &'a Configuration,
+    /// Where the configuration is activated: its target, or this machine.
+    pub machine: &'a Machine,
+    pub policy: &'a Policy,
+    /// `--timeout`: bounds the inspection and the pending-reboot read.
+    pub timeout: Duration,
+}
+
+/// Runs a root step's argv as root: directly when the user is root on the machine, else through
+/// `sudo -n`, which never prompts. `LC_ALL=C` keeps sudo's messages in English for
+/// [`sudo_refused`].
+pub const ROOT: Script =
+    Script::new(r#"if [ "$(id -u)" -eq 0 ]; then exec "$@"; fi; exec env LC_ALL=C sudo -n "$@""#);
+
+/// `command` as a root step (spec 15.11): `sh -c <ROOT> sh <argv…>`, on this machine too, since
+/// whether sudo is needed is only known there.
+pub fn as_root(command: Command) -> Command {
+    let mut root = ROOT.command(std::iter::once(command.program).chain(command.args));
+    root.stdin = command.stdin;
+    root.stderr = command.stderr;
+    root.env = command.env;
+    root
+}
+
+/// The error of a root step that sudo refused because it would need a password.
+pub fn sudo_refused(machine: &Machine, output: &Output) -> Option<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .contains("sudo: a password is required")
+        .then(|| format!("passwordless sudo required on {machine}"))
+}
+
+/// One round trip that reads the reboot-relevant entries of `/run/booted-system` and of `$1`,
+/// the boot ID and the failed units, each section after a `::scry <name>` line. With `$2` set
+/// to `dry-activate` it also reads both switch-inhibitor files and ends in `$1`'s
+/// `dry-activate`, its stdout sent to stderr with the rest of its output, so stdout holds only
+/// the sections and the exit status is `dry-activate`'s.
+const READ: Script = Script::new(
+    r#"new=$1
+for side in booted new; do
+  d=/run/booted-system
+  if [ $side = new ]; then d=$new; fi
+  for f in kernel initrd kernel-modules systemd; do
+    echo "::scry $side $f"
+    readlink "$d/$f" 2>/dev/null
+  done
+  echo "::scry $side kernel-params"
+  cat "$d/kernel-params" 2>/dev/null
+  echo
+done
+echo "::scry boot-id"
+cat /proc/sys/kernel/random/boot_id 2>/dev/null
+echo "::scry failed-units"
+systemctl --failed --plain --no-legend --no-pager 2>/dev/null
+if [ "$2" = dry-activate ]; then
+  echo "::scry current switch-inhibitors"
+  cat /run/current-system/switch-inhibitors 2>/dev/null
+  echo
+  echo "::scry new switch-inhibitors"
+  cat "$new/switch-inhibitors" 2>/dev/null
+  echo
+  exec "$new/bin/switch-to-configuration" dry-activate >&2
+fi"#,
+);
+
+const SENTINEL: &str = "::scry ";
+
+/// Prepares one host. Never fails: a failed step becomes [`Impact::PrepareFailed`].
+pub async fn prepare(exec: &dyn Exec, job: &Job<'_>) -> Impact {
+    let result = match impact::start(job.review) {
+        Start::Final(impact) => return impact,
+        Start::PendingRead => pending(exec, job).await,
+        Start::Steps => steps(exec, job).await,
+    };
+    result.unwrap_or_else(|error| Impact::PrepareFailed(format!("{error:#}")))
+}
+
+/// Spec 15.3 case 4: `/run/current-system` is the reviewed toplevel; does the booted system
+/// differ from it? No root needed.
+async fn pending(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
+    let command = READ.command(["/run/current-system", ""]);
+    let output = bounded(job.timeout, exec.run(job.machine, command)).await?;
+    if let Some(error) = crate::fetch::unexplained(&output) {
+        return Err(error.into());
+    }
+    let reads = Reads::parse(&output.stdout);
+    let reboot = impact::reboot_reasons(&reads.booted, &reads.new);
+    if reboot.is_empty() {
+        return Ok(Impact::Unchanged);
+    }
+    Ok(Impact::Prepared(Box::new(Prepared {
+        pending: true,
+        units: Units::default(),
+        critical: Vec::new(),
+        reboot,
+        facts: Vec::new(),
+        boot_id: reads.boot_id(job.machine)?,
+        failed_units: reads.failed_units,
+        local: *job.machine == Machine::Local,
+    })))
+}
+
+/// Spec 15.3 case 5: copy, inspect, check hooks.
+async fn steps(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
+    let new = job
+        .review
+        .new
+        .as_ref()
+        .context("the review has no new side")?;
+    copy(exec, job.machine, new).await?;
+
+    let command = as_root(READ.command([new.path.as_str(), "dry-activate"]));
+    let output = bounded(job.timeout, exec.run(job.machine, command)).await?;
+    if let Some(error) = sudo_refused(job.machine, &output) {
+        bail!(error);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.success() {
+        bail!(dry_activate::error(&stderr));
+    }
+    let reads = Reads::parse(&output.stdout);
+    let units = dry_activate::units(&stderr);
+    let mut reboot = impact::reboot_reasons(&reads.booted, &reads.new);
+    let [current, next] = &reads.inhibitors;
+    reboot.extend(impact::inhibitor_changes(current, next)?);
+    let boot_id = reads.boot_id(job.machine)?;
+
+    let facts = check_hooks(exec, job, &new.path, &units).await?;
+    let critical = impact::critical(
+        &units,
+        &impact::critical_units(job.policy, &job.review.name),
+    );
+    Ok(Impact::Prepared(Box::new(Prepared {
+        pending: false,
+        units,
+        critical,
+        reboot,
+        facts,
+        boot_id,
+        failed_units: reads.failed_units,
+        local: *job.machine == Machine::Local,
+    })))
+}
+
+/// `nix copy` on this machine to the target, unless the new side already lives there
+/// (`buildOnTarget`, or a configuration without a target). Its own `ssh` rides the run's
+/// connection through `NIX_SSHOPTS`; no timeout, like a build.
+async fn copy(exec: &dyn Exec, machine: &Machine, new: &Side) -> Result<()> {
+    let Machine::Remote(remote) = machine else {
+        return Ok(());
+    };
+    if new.location == machine.location() {
+        return Ok(());
+    }
+    let options = exec.ssh_options(remote).await?;
+    let mut command = Command::new(
+        "nix",
+        [
+            "--extra-experimental-features",
+            "nix-command",
+            "copy",
+            "--substitute-on-destination",
+            "--to",
+            &format!("ssh-ng://{}", remote.target),
+            &new.path,
+        ],
+    );
+    command.env = vec![("NIX_SSHOPTS".to_owned(), ssh::join_nix_sshopts(&options))];
+    crate::source::success("nix", exec.run(&Machine::Local, command).await?)?;
+    Ok(())
+}
+
+/// The check hooks of the host's group, then the host's own, in order; each non-empty trimmed
+/// stdout becomes a fact.
+async fn check_hooks(
+    exec: &dyn Exec,
+    job: &Job<'_>,
+    toplevel: &str,
+    units: &Units,
+) -> Result<Vec<Fact>> {
+    let name = job.review.name.as_str();
+    let group = impact::group(job.policy, name);
+    let own = job.policy.hosts.get(name);
+    let hooks = group
+        .map(|g| &g.hooks.check)
+        .into_iter()
+        .chain(own.map(|h| &h.hooks.check))
+        .flatten();
+    let timeout = [
+        own.and_then(|h| h.timeouts.hook),
+        group.and_then(|g| g.timeouts.hook),
+        job.policy.timeouts.hook,
+        Timeouts::DEFAULT.hook,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .unwrap_or_default();
+    let context = Context::Host {
+        host: name,
+        machine: job.machine,
+        phase: Phase::Check,
+        action: None,
+        toplevel,
+        units,
+    };
+    let mut facts = Vec::new();
+    for check in hooks {
+        // Prepare runs while the TUI owns the terminal: there is no log for the lines to go to.
+        let (lines, _) = tokio::sync::mpsc::unbounded_channel();
+        let stdout = hook::run(exec, check, &context, Duration::from_secs(timeout), lines).await?;
+        let text = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if !text.is_empty() {
+            facts.push(Fact {
+                hook: hook::name(check).to_owned(),
+                text,
+            });
+        }
+    }
+    Ok(facts)
+}
+
+async fn bounded<T>(
+    timeout: Duration,
+    command: impl Future<Output = Result<T, ExecError>>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, command)
+        .await
+        .map_err(|_| anyhow!("timeout after {} s", timeout.as_secs()))?
+        .map_err(Into::into)
+}
+
+/// [`READ`]'s sections.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reads {
+    booted: Boot,
+    /// The new toplevel, or `/run/current-system` for the pending-reboot read.
+    new: Boot,
+    /// `/run/current-system`'s and the new toplevel's; empty when absent or not read.
+    inhibitors: [String; 2],
+    boot_id: String,
+    failed_units: Vec<String>,
+}
+
+impl Reads {
+    fn parse(stdout: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(stdout);
+        let mut sections: BTreeMap<&str, String> = BTreeMap::new();
+        let mut current = None;
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix(SENTINEL) {
+                sections.entry(name).or_default();
+                current = Some(name);
+            } else if let Some(section) = current.and_then(|name| sections.get_mut(name)) {
+                section.push_str(line);
+                section.push('\n');
+            }
+        }
+        let get = |name: &str| sections.get(name).map_or("", |s| s.trim()).to_owned();
+        let boot = |side: &str| Boot {
+            kernel: get(&format!("{side} kernel")),
+            initrd: get(&format!("{side} initrd")),
+            kernel_modules: get(&format!("{side} kernel-modules")),
+            systemd: get(&format!("{side} systemd")),
+            kernel_params: get(&format!("{side} kernel-params")),
+        };
+        Self {
+            booted: boot("booted"),
+            new: boot("new"),
+            inhibitors: [
+                get("current switch-inhibitors"),
+                get("new switch-inhibitors"),
+            ],
+            boot_id: get("boot-id"),
+            failed_units: get("failed-units")
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// Execution compares the boot ID after a reboot with this one, so prepare cannot go on
+    /// without it.
+    fn boot_id(&self, machine: &Machine) -> Result<String> {
+        if self.boot_id.is_empty() {
+            bail!("no boot ID read on {machine}");
+        }
+        Ok(self.boot_id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests;
