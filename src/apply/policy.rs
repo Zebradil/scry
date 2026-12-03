@@ -7,7 +7,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::types::{Hook, Policy, Timeouts};
+use super::impact::BUILT_IN_CRITICAL;
+use super::types::{Group, Hook, Hooks, Phase, Policy, Timeouts};
 use crate::exec::{Command, Exec};
 use crate::source::success;
 use crate::transport::machine::Machine;
@@ -273,6 +274,64 @@ fn cycle<'a>(edges: &BTreeMap<&'a str, BTreeSet<&'a str>>) -> Option<Vec<&'a str
     edges
         .keys()
         .find_map(|&node| visit(node, edges, &mut Vec::new(), &mut done))
+}
+
+/// The group `host` is a member of.
+pub fn group_of<'a>(policy: &'a Policy, host: &str) -> Option<&'a Group> {
+    policy
+        .groups
+        .values()
+        .find(|group| group.members.iter().any(|m| m == host))
+}
+
+/// `host`'s timeouts, merged field by field host over group over run level over
+/// [`Timeouts::DEFAULT`], so every field is set (spec 15.5).
+pub fn host_timeouts(policy: &Policy, host: &str) -> Timeouts {
+    let levels = [
+        policy.hosts.get(host).map(|h| h.timeouts),
+        group_of(policy, host).map(|g| g.timeouts),
+        Some(policy.timeouts),
+        Some(Timeouts::DEFAULT),
+    ];
+    let pick = |field: fn(&Timeouts) -> Option<u64>| levels.iter().flatten().find_map(field);
+    Timeouts {
+        activation: pick(|t| t.activation),
+        reboot_down: pick(|t| t.reboot_down),
+        reboot_up: pick(|t| t.reboot_up),
+        settle: pick(|t| t.settle),
+        hook: pick(|t| t.hook),
+    }
+}
+
+/// `host`'s own hooks of `phase` in run order: group then host, and for `post` host then group
+/// (spec 15.5). The run level's hooks run once for the whole run, so they are not included.
+pub fn host_hooks<'a>(policy: &'a Policy, host: &str, phase: Phase) -> Vec<&'a Hook> {
+    let of = |hooks: &'a Hooks| match phase {
+        Phase::Check => &hooks.check,
+        Phase::Pre => &hooks.pre,
+        Phase::Post => &hooks.post,
+    };
+    let group = group_of(policy, host).map(|g| of(&g.hooks));
+    let own = policy.hosts.get(host).map(|h| of(&h.hooks));
+    let (first, second) = match phase {
+        Phase::Post => (own, group),
+        Phase::Check | Phase::Pre => (group, own),
+    };
+    first.into_iter().chain(second).flatten().collect()
+}
+
+/// The built-in critical units plus the policy's `criticalUnits` for the run, `host`'s group
+/// and `host` (spec 15.4, 15.5).
+pub fn host_critical_units(policy: &Policy, host: &str) -> Vec<String> {
+    let group = group_of(policy, host).map(|g| &g.critical_units);
+    let own = policy.hosts.get(host).map(|h| &h.critical_units);
+    BUILT_IN_CRITICAL
+        .iter()
+        .map(|&u| u.to_owned())
+        .chain(policy.critical_units.iter().cloned())
+        .chain(group.into_iter().flatten().cloned())
+        .chain(own.into_iter().flatten().cloned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -657,5 +716,68 @@ mod tests {
         let elsewhere = read_flake(format!("{{ scryRollout.{other}.hooks.pre = [ \"/x\" ]; }}"));
         assert_eq!(elsewhere.await.unwrap(), Policy::default());
         assert_eq!(read_flake("{ }".into()).await.unwrap(), Policy::default());
+    }
+
+    #[test]
+    fn per_host_merges() {
+        let hook = |exe: &str| format!(r#"{{ "exe": "/hooks/bin/{exe}", "installables": [] }}"#);
+        let policy: Policy = serde_json::from_str(&format!(
+            r#"{{
+              "criticalUnits": [ "run.service" ],
+              "timeouts": {{ "hook": 60, "settle": 30 }},
+              "hooks": {{ "pre": [ {run} ] }},
+              "groups": {{ "nodes": {{
+                "members": [ "node-a" ],
+                "criticalUnits": [ "k3s.service" ],
+                "timeouts": {{ "hook": 50, "activation": 40 }},
+                "hooks": {{ "pre": [ {group} ], "post": [ {group} ] }}
+              }} }},
+              "hosts": {{ "node-a": {{
+                "criticalUnits": [ "etcd.service" ],
+                "timeouts": {{ "hook": 20 }},
+                "hooks": {{ "pre": [ {host} ], "post": [ {host} ] }}
+              }} }}
+            }}"#,
+            run = hook("lock"),
+            group = hook("drain"),
+            host = hook("cordon"),
+        ))
+        .unwrap();
+
+        let node = host_critical_units(&policy, "node-a");
+        assert_eq!(node[..6], BUILT_IN_CRITICAL.map(str::to_owned));
+        assert_eq!(node[6..], ["run.service", "k3s.service", "etcd.service"]);
+        assert_eq!(host_critical_units(&policy, "web-a")[6..], ["run.service"]);
+
+        let timeouts = |host| host_timeouts(&policy, host);
+        let node = Timeouts {
+            activation: Some(40),
+            reboot_down: Some(120),
+            reboot_up: Some(600),
+            settle: Some(30),
+            hook: Some(20),
+        };
+        assert_eq!(timeouts("node-a"), node);
+        assert_eq!(timeouts("web-a").hook, Some(60));
+        assert_eq!(timeouts("web-a").activation, Some(600));
+        assert_eq!(
+            host_timeouts(&Policy::default(), "web-a"),
+            Timeouts::DEFAULT
+        );
+
+        let names = |phase| -> Vec<&str> {
+            host_hooks(&policy, "node-a", phase)
+                .iter()
+                .map(|h| h.exe.as_str())
+                .collect()
+        };
+        assert_eq!(names(Phase::Pre), ["/hooks/bin/drain", "/hooks/bin/cordon"]);
+        assert_eq!(
+            names(Phase::Post),
+            ["/hooks/bin/cordon", "/hooks/bin/drain"]
+        );
+        assert!(names(Phase::Check).is_empty());
+        assert!(host_hooks(&policy, "web-a", Phase::Pre).is_empty());
+        assert_eq!(group_of(&policy, "node-a").unwrap().members, ["node-a"]);
     }
 }

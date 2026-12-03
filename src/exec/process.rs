@@ -75,7 +75,7 @@ impl Process {
             program: command.program.clone(),
             source: io::Error::new(io::ErrorKind::InvalidInput, error),
         };
-        if !command.env.is_empty() {
+        if !command.env.is_empty() || !command.env_remove.is_empty() {
             return Err(invalid(
                 "environment variables are for local commands".to_owned(),
             ));
@@ -87,7 +87,15 @@ impl Process {
             .get_or_try_init(|| self.sharing(remote))
             .await?;
         let args = ssh::run_args(&self.nix_sshopts, remote, &sharing.options(), &line);
-        let spawned = self.spawn(&self.ssh, &args, &command.stdin, command.stderr, &[], lines);
+        let spawned = self.spawn(
+            &self.ssh,
+            &args,
+            &command.stdin,
+            command.stderr,
+            &[],
+            &[],
+            lines,
+        );
         let output = connection
             .run(
                 spawned,
@@ -107,7 +115,7 @@ impl Process {
     async fn sharing(&self, remote: &Remote) -> Result<Sharing, ExecError> {
         let args = ssh::config_args(&self.nix_sshopts, remote);
         let output = self
-            .spawn(&self.ssh, &args, &[], Stderr::Capture, &[], None)
+            .spawn(&self.ssh, &args, &[], Stderr::Capture, &[], &[], None)
             .await
             .map_err(|error| spawn_error(&self.ssh, error))?;
         if !output.success() {
@@ -134,6 +142,7 @@ impl Process {
         Ok(Sharing::Own(dir.path().join(n.to_string())))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn(
         &self,
         program: &str,
@@ -141,12 +150,16 @@ impl Process {
         stdin: &[u8],
         stderr: Stderr,
         env: &[(String, String)],
+        env_remove: &[String],
         lines: Option<&LineSink>,
     ) -> io::Result<Output> {
         if self.debug {
             eprintln!("scry: debug: run {program} {args:?}");
         }
         let mut command = tokio::process::Command::new(program);
+        for key in env_remove {
+            command.env_remove(key);
+        }
         command
             .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -249,6 +262,7 @@ impl Process {
                         &command.stdin,
                         command.stderr,
                         &command.env,
+                        &command.env_remove,
                         lines,
                     )
                     .await
@@ -267,7 +281,7 @@ impl Process {
         {
             let args = ssh::exit_args(&self.nix_sshopts, remote, &sharing.options());
             let _ = self
-                .spawn(&self.ssh, &args, &[], Stderr::Capture, &[], None)
+                .spawn(&self.ssh, &args, &[], Stderr::Capture, &[], &[], None)
                 .await;
             let _ = std::fs::remove_file(socket);
         }
@@ -727,8 +741,9 @@ exec sh -c "$line"
     #[tokio::test]
     async fn local_env_and_streamed_lines() {
         let process = local();
-        let mut command = sh("echo \"$SCRY_TEST\"; echo err >&2; printf tail");
+        let mut command = sh("echo \"$SCRY_TEST${HOME+home}\"; echo err >&2; printf tail");
         command.env = vec![("SCRY_TEST".to_owned(), "a b".to_owned())];
+        command.env_remove = vec!["HOME".to_owned()];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let output = process
             .run_lines(&Machine::Local, command, tx)

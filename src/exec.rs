@@ -102,6 +102,9 @@ pub struct Command {
     /// Added to the child's environment. Local commands only: a remote command with any is
     /// refused, since `ssh` would not pass it on (hooks and `nix copy`, spec 15).
     pub env: Vec<(String, String)>,
+    /// Removed from the child's environment before `env` is added, so a hook does not inherit
+    /// a variable spec 15.6 leaves unset. Local commands only, like `env`.
+    pub env_remove: Vec<String>,
 }
 
 impl Command {
@@ -117,6 +120,7 @@ impl Command {
             stdin: Vec::new(),
             stderr: Stderr::Capture,
             env: Vec::new(),
+            env_remove: Vec::new(),
         }
     }
 }
