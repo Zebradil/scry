@@ -33,8 +33,8 @@ that is not done.
 | M10 | Apply contract: spec 15 and the 6.1/14 changes, GLOSSARY, ADR 0080, module map, `apply::types`, submodule skeleton, `indicatif`; seam additions (`Command::env`, `run_lines`, `ssh_options`, `reset`) | 15 | — | done |
 | M11 | Policy reader: `nix eval` of `scryRollout.<system>` with the hook transform, validation, missing output means defaults, hook builds | 15.5 | M10 | |
 | M12 | Prepare and impact: copy, root inspection, `dry-activate` reader, reboot reasons incl. switch inhibitors, failed-unit snapshot, critical units, check hooks; the hook runner shared with M15 | 15.3, 15.4, 15.6, 15.11 | M10 | |
-| M13 | Scheduler, pure: groups, concurrency, `after`, `--jobs`, unchosen hosts, failure propagation, order preview | 15.8, 15.9 | M10 | |
-| M14 | Progress output: event log `HH:MM:SS host step message`, indicatif bars, log only when not a terminal; snapshot tests | 15.10 | M10 | |
+| M13 | Scheduler, pure: groups, concurrency, `after`, `--jobs`, unchosen hosts, failure propagation, order preview | 15.8, 15.9 | M10 | done |
+| M14 | Progress output: event log `HH:MM:SS host step message`, indicatif bars, log only when not a terminal; snapshot tests | 15.10 | M10 | done |
 | M15 | Executor and verification: per-host procedure, `systemd-run`, reboot wait and reconnect, verification, Ctrl-C semantics, on the M13 scheduler; stateful fake-seam scenarios | 15.8–15.11 | M12, M13 | |
 | M16 | TUI approval: checkbox and impact columns, Activation block, `o` actions, order preview line, armed `a` | 15.7 | M12, M13 | |
 | M17 | Wiring: `--apply` flag and its conflicts, run flow, exit codes, fixture apply scenarios, completions, README | 15.1, 15.2, 15.10, 11 | M11, M14–M16 | |

@@ -25,8 +25,31 @@ spec is [`spec.md`](spec.md).
   by the orchestrator in the milestone worktree) besides the Claude review subagent. Call the user
   only for real blockers. Opus; effort xhigh for M11, M12, M15, high otherwise. Committed records
   use generic host names. The fleet's `scryRollout` is a PR in znix, left open for the user.
-- Wave 1 started 2026-12-03: M11–M14 implementers and the znix policy agent, each in its own
-  worktree branched from the integration branch (znix: from its `origin/main`).
+- Wave 1 (2026-12-03): M13 and M14 reviewed (Claude and Gemini), fixed and merged into the
+  integration branch; their worktrees are removed. znix PR #322 (`scryRollout`) is open for the
+  user. M11 (`.worktrees/wt-261203-184255-m11-policy`): both reviews done, fix round sent
+  (GC-root `path`-context hooks, `builtins.currentSystem` instead of `nix config show system`,
+  non-string hooks, narrower missing-attribute match, offender paths for bad numbers, build
+  stderr tail, tests). M12 (`.worktrees/wt-261203-184256-m12-prepare`): implemented; Claude
+  review pending at the usage-limit pause; Gemini's findings, not yet sent to an implementer:
+  1. medium: the inspection script uses `readlink` (outside 6.1/15.11's commands) with
+     `2>/dev/null`; without it every link section is empty and reboot reasons vanish. Use
+     `ls -ldn` parsed by `tree::parse_line`, or add `readlink` to 15.11 and fail when absent.
+  2. medium: `prepare.rs:175` skips the copy when `new.location == machine.location()`; a
+     remote host whose SSH alias is `local` matches a locally built side. Pass whether the new
+     side lives on the target instead of comparing strings.
+  3. medium: `systemctl --failed` errors are swallowed; prepare succeeds with no failed units.
+     Capture its status (like `fetch::SCRIPT`'s `::scry failed`) and fail prepare.
+  4. low: `sudo_refused` ignores the exit status; check `!output.success()`.
+  5. low: hooks inherit `SCRY_*` from scry's environment where 15.6 leaves them unset; remove
+     unused ones when spawning (needs an `env_remove` on `exec::Command`, or `env -u`).
+  6. low: untested: group-then-host check-hook fact order, `timeouts.hook` precedence, a
+     hanging pending-reboot read.
+  Open spec question from M12: `switch-to-configuration` exits 100 when the init interface
+  version changes; 15.3 makes that `prepare failed`, though the host only needs a reboot.
+- Review runner: `cursor-review.sh <worktree> <milestone> "<sections>" <base>` in the session
+  scratchpad wraps cursor-agent with the review brief; if the scratchpad is gone, rebuild it from
+  the review steps below plus the model flag above.
 - Subagents cannot SSH in auto mode: M12 and M15 are tested on the fake seam only. Every
   real-machine step belongs to M18, run from the main session as one reviewable script.
 - ADR blocks: M11 0090, M12 0100, M13 0110, M14 0120, M15 0130, M16 0140, M17 0150, M18 0160.
