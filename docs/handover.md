@@ -30,7 +30,10 @@ spec is [`spec.md`](spec.md).
   `RebootReason::InitInterface` (spec 15.3/15.4 amended), and per-host policy helpers in
   `apply::policy` (`group_of`, `host_timeouts`, `host_hooks`, `host_critical_units`) for M15.
   znix PR #322 (`scryRollout`) is open for the user.
-- Wave 2 (M15, M16) started 2026-12-03 23:40, each in a worktree from the integration branch.
+- Wave 2 done (2026-12-04): M15 and M16 reviewed, fixed, merged. M17 (`.worktrees/wt-261204-000923-m17-wiring`)
+  reviewed by both; fix round running (policy read after selection, duplicate names across flake
+  sets, permit-free final impacts, pending signal before run-level `pre` hooks, tests). Then M18
+  with the user.
 - Review runner: `cursor-review.sh <worktree> <milestone> "<sections>" <base>` in the session
   scratchpad wraps cursor-agent with the review brief; if the scratchpad is gone, rebuild it from
   the review steps below plus the model flag above.
