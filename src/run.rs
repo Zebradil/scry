@@ -20,6 +20,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::apply::impact::{self, Start};
 use crate::apply::progress::Progress;
 use crate::apply::types::{Event, Impact, Policy};
 use crate::apply::{execute, policy, prepare};
@@ -445,18 +446,24 @@ async fn fetch_all(
                     prepared: None,
                 };
             };
-            let _permit = prepares.acquire().await.expect("never closed");
             // Only a fetched configuration has machines; any other ended in an error, whose
             // impact prepare decides without a machine.
             let (machine, new_machine) = machines.unwrap_or((Machine::Local, Machine::Local));
-            let job = prepare::Job {
-                review: &configuration,
-                machine: &machine,
-                new_machine: &new_machine,
-                policy: &preparing.policy,
-                timeout,
+            let impact = match impact::start(&configuration) {
+                // No step, so no permit: an offline host does not wait behind another's copy.
+                Start::Final(impact) => impact,
+                Start::PendingRead | Start::Steps => {
+                    let _permit = prepares.acquire().await.expect("never closed");
+                    let job = prepare::Job {
+                        review: &configuration,
+                        machine: &machine,
+                        new_machine: &new_machine,
+                        policy: &preparing.policy,
+                        timeout,
+                    };
+                    prepare::prepare(&*exec, &job).await
+                }
             };
-            let impact = prepare::prepare(&*exec, &job).await;
             let _ = preparing
                 .impacts
                 .send((configuration.name.clone(), impact.clone()));
@@ -622,8 +629,8 @@ where
 /// The plans, and with `--apply` the policy.
 type Planned = (Mode, Vec<Plan>, Option<Policy>);
 
-/// `scry colmena` up to the plans: version check, revision, step 1, with `--apply` the policy,
-/// selection, step 2 for head and base, build step.
+/// `scry colmena` up to the plans: version check, revision, step 1, selection, with `--apply`
+/// the policy, step 2 for head and base, build step.
 async fn colmena(
     exec: &Arc<dyn Exec>,
     args: &ColmenaArgs,
@@ -633,7 +640,7 @@ async fn colmena(
     err: &mut impl Write,
 ) -> Result<Planned> {
     colmena::check(&**exec).await?;
-    colmena::check_lock(&**exec, &env.cwd).await?;
+    let flake = colmena::check_lock(&**exec, &env.cwd).await?;
     let revision = match &args.source.base {
         Some(rev) => {
             let worktree = temp.join("worktree");
@@ -652,17 +659,6 @@ async fn colmena(
     if nodes.is_empty() {
         bail!("the hive has no nodes");
     }
-    let policy = if args.source.apply {
-        let hive = crate::source::locate(&**exec, &env.cwd, Path::new("/"), HIVES).await?;
-        let flake = hive
-            .as_deref()
-            .and_then(|h| h.strip_suffix("/flake.nix"))
-            .map(|dir| if dir.is_empty() { "/" } else { dir });
-        let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
-        Some(rollout_policy(exec, flake, &names, temp, err).await?)
-    } else {
-        None
-    };
     let candidates: Vec<Candidate<'_>> = nodes
         .iter()
         .map(|n| Candidate {
@@ -673,6 +669,12 @@ async fn colmena(
     let chosen = match &args.source.on {
         Some(patterns) => select::select(&candidates, patterns, true)?,
         None => (0..nodes.len()).collect(),
+    };
+    let policy = if args.source.apply {
+        let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        Some(rollout_policy(exec, flake.as_deref(), &names, temp, err).await?)
+    } else {
+        None
     };
     let selected: Vec<Selected> = chosen
         .iter()
@@ -757,8 +759,8 @@ async fn colmena(
     Ok((mode, plans, policy))
 }
 
-/// `scry flake` up to the plans: `REF#name`, revision, listing, with `--apply` the policy,
-/// selection, one evaluation per configuration for head and base, build step.
+/// `scry flake` up to the plans: `REF#name`, revision, listing, selection, with `--apply` the
+/// policy, one evaluation per configuration for head and base, build step.
 async fn flake(
     exec: &Arc<dyn Exec>,
     args: &FlakeArgs,
@@ -796,12 +798,6 @@ async fn flake(
     if entries.is_empty() {
         bail!("{reference} has no nixosConfigurations, darwinConfigurations or homeConfigurations");
     }
-    let policy = if args.source.apply {
-        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        Some(rollout_policy(exec, Some(reference), &names, temp, err).await?)
-    } else {
-        None
-    };
     let hosts = match revision {
         None => flake::hosts(&**exec, env.macos).await?,
         Some(_) => Vec::new(),
@@ -837,6 +833,13 @@ async fn flake(
             .into());
         }
         chosen
+    };
+    let policy = if args.source.apply {
+        unique_names(&entries, &chosen)?;
+        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        Some(rollout_policy(exec, Some(reference), &names, temp, err).await?)
+    } else {
+        None
     };
     for given in &args.targets {
         if !chosen.iter().any(|&i| entries[i].name == given.name) {
@@ -920,8 +923,25 @@ async fn flake(
     Ok((mode, plans, policy))
 }
 
-/// The policy of `flake` (spec 15.5), with its hooks built right after it is read, before any
-/// evaluation or build of the toplevels; `None` (a hive without `flake.nix`) has the default
+/// Apply mode tells hosts apart by name: prepare, approval and execution would mix up two
+/// selected configurations of one name in different sets (ADR 0150).
+fn unique_names(entries: &[flake::Entry], chosen: &[usize]) -> Result<(), UsageError> {
+    for (at, &i) in chosen.iter().enumerate() {
+        let name = &entries[i].name;
+        if let Some(&j) = chosen[at + 1..].iter().find(|&&j| entries[j].name == *name) {
+            return Err(UsageError(format!(
+                "--apply: {name} names a configuration in {} and in {}, which apply cannot \
+                 tell apart; leave it out of the selection",
+                entries[i].set.attribute(),
+                entries[j].set.attribute()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The policy of `flake` (spec 15.5), with its hooks built right after it is read, after the
+/// selection and before any evaluation or build of the toplevels; `None` (a hive without `flake.nix`) has the default
 /// policy. `names` are every configuration of the source.
 async fn rollout_policy(
     exec: &Arc<dyn Exec>,

@@ -67,11 +67,12 @@ pub async fn check(exec: &dyn Exec) -> Result<()> {
 /// Refuses a flake hive whose `flake.lock` is missing or out of date. colmena 0.5 evaluates it
 /// with a `nix eval` that would write the lock into the user's checkout, and offers no way to
 /// pass `--no-write-lock-file` (ADR 0050). Finds the hive from `dir` as colmena does; a
-/// `hive.nix` hive, or none, passes.
-pub async fn check_lock(exec: &dyn Exec, dir: &Path) -> Result<()> {
+/// `hive.nix` hive, or none, passes. Returns the flake hive's directory, which also holds the
+/// rollout policy (spec 15.5).
+pub async fn check_lock(exec: &dyn Exec, dir: &Path) -> Result<Option<String>> {
     let hive = locate(exec, dir, Path::new("/"), &["flake.nix", "hive.nix"]).await?;
     let Some(flake) = hive.as_deref().and_then(|h| h.strip_suffix("/flake.nix")) else {
-        return Ok(());
+        return Ok(None);
     };
     let flake = if flake.is_empty() { "/" } else { flake };
     let metadata = Command::new(
@@ -93,7 +94,7 @@ pub async fn check_lock(exec: &dyn Exec, dir: &Path) -> Result<()> {
         );
     }
     success("nix", output).context("reading the hive's flake")?;
-    Ok(())
+    Ok(Some(flake.to_owned()))
 }
 
 /// `colmena <args…>` on this machine, in `dir`.
