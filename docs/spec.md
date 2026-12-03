@@ -1362,8 +1362,9 @@ Recovery is out of scope (14).
 **Output**: one log line per event, `HH:MM:SS <host> <step> <message>`, the host coloured (8.5),
 hook output indented under it; failures red, verified green. Below the log, one progress bar per
 host shows its current step and elapsed time, pinned at the bottom, with the log scrolling above
-(indicatif `MultiProgress`). When stderr is not a terminal or colour is off, there are no bars and
-no colour. The log goes to stderr. A run-level hook gets a log line when it starts and when it
+(indicatif `MultiProgress`). The log goes to stderr, coloured as 4.6 decides with stderr in place
+of stdout, so under `--color auto` a stderr that is not a terminal gets no colour. Bars need colour
+and a terminal on stderr; without either, the log runs alone. A run-level hook gets a log line when it starts and when it
 ends, red with its error when it failed. At the end, a summary lists every failed run-level hook,
 then every chosen host with `verified`, `failed: <reason>`, `blocked by <host or hook>` or
 `interrupted`.

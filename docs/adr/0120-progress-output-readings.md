@@ -26,12 +26,13 @@ fill them; the snapshot tests in `src/apply/progress.rs` pin them.
   run-level hooks as `<phase> <hook>`, then every chosen host in plan order, names padded to one
   column. A host the executor never ended reads `interrupted`.
 
-## Colour and bars
+## Bars
 
-- **Colour** follows `render::color_enabled` with stderr in place of stdout, since the log goes
-  to stderr: `--color always` colours a log written to a file, and `NO_COLOR` turns it off.
-  Spec 15.10's "not a terminal: no colour" is the `auto` case.
-- **Bars** need both colour and a terminal on stderr. A bar shows the host, the elapsed time and
-  the current step. Elapsed time counts from the host's first step after `waiting`, so a host
-  held back by its group does not look slow. A host's bar ends with its outcome; the `finished`
-  event clears the bars after the summary, so what stays on screen is the log and the summary.
+- **A terminal indicatif cannot draw on** (`TERM=dumb` or unset) hides its `MultiProgress`, whose
+  `println` then drops the log: such a terminal gets the log alone.
+- **A bar** shows the host, the elapsed time as `HH:MM:SS` and the current step. A waiting bar
+  shows no time and does not tick; time counts from the host's first step after `waiting`, so a
+  host held back by its group does not look slow.
+- **An ended host's bar is removed**: its outcome is in the log, and indicatif draws no more bars
+  than the screen is tall, so finished bars would push running ones out of sight. `finished`
+  ends every bar left, then the summary and the log stay on screen.
