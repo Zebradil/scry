@@ -6,6 +6,7 @@
 //! waiting forever.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 use super::types::{Lane, Outcome, Policy, Preview, Stage};
 
@@ -60,7 +61,7 @@ impl Schedule {
     pub fn new<'a>(
         policy: &Policy,
         chosen: impl IntoIterator<Item = &'a str>,
-        jobs: usize,
+        jobs: NonZeroUsize,
     ) -> Self {
         fn members<'p>(policy: &'p Policy, name: &'p str) -> Vec<&'p str> {
             match policy.groups.get(name) {
@@ -154,8 +155,10 @@ impl Schedule {
         }
         // A host is ready once its predecessors are popped, so its level is final; edge weights
         // are never negative, so levels pop in rising order, names breaking ties.
-        let mut ready: BTreeSet<(usize, usize)> =
-            (0..hosts.len()).filter(|&i| indegree[i] == 0).map(|i| (0, i)).collect();
+        let mut ready: BTreeSet<(usize, usize)> = (0..hosts.len())
+            .filter(|&i| indegree[i] == 0)
+            .map(|i| (0, i))
+            .collect();
         let mut order = Vec::with_capacity(hosts.len());
         while let Some((_, i)) = ready.pop_first() {
             order.push(i);
@@ -172,10 +175,18 @@ impl Schedule {
         Self {
             hosts,
             groups,
-            jobs: jobs.max(1),
+            jobs: jobs.get(),
             ungrouped_running: 0,
             order,
         }
+    }
+
+    /// Every chosen host in start priority order: the plan order of `Event::Started`.
+    pub fn plan(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .map(|&i| self.hosts[i].name.clone())
+            .collect()
     }
 
     /// The hosts to start now, in start order; from here on they count as running. Call it once
@@ -354,7 +365,11 @@ mod tests {
     }
 
     fn schedule(policy: &Policy, chosen: &[&str], jobs: usize) -> Schedule {
-        Schedule::new(policy, chosen.iter().copied(), jobs)
+        Schedule::new(
+            policy,
+            chosen.iter().copied(),
+            NonZeroUsize::new(jobs).unwrap(),
+        )
     }
 
     fn failed() -> Outcome {
@@ -387,6 +402,7 @@ mod tests {
                  "after": { "a-web": [ "z-db" ], "b-web": [ "c-db" ] } }"#,
         );
         let mut s = schedule(&p, &["a-web", "b-web", "c-db", "d-busy", "z-db"], 1);
+        assert_eq!(s.plan(), ["c-db", "d-busy", "z-db", "a-web", "b-web"]);
         assert_eq!(s.start(), ["c-db", "d-busy", "z-db"]);
         for h in ["c-db", "z-db", "d-busy"] {
             s.end(h, &Verified);
@@ -598,8 +614,11 @@ mod tests {
         for i in (1..n).rev() {
             hosts.swap(i, rng.below(i + 1));
         }
-        let rank: BTreeMap<String, usize> =
-            hosts.iter().enumerate().map(|(r, h)| (h.clone(), r)).collect();
+        let rank: BTreeMap<String, usize> = hosts
+            .iter()
+            .enumerate()
+            .map(|(r, h)| (h.clone(), r))
+            .collect();
         let mut p = Policy::default();
         for h in &hosts {
             let g = rng.below(4);
@@ -667,7 +686,11 @@ mod tests {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         for _ in 0..3000 {
             let (p, chosen, jobs) = random_case(&mut rng);
-            let mut s = Schedule::new(&p, chosen.iter().map(String::as_str), jobs);
+            let mut s = Schedule::new(
+                &p,
+                chosen.iter().map(String::as_str),
+                NonZeroUsize::new(jobs).unwrap(),
+            );
             let group_of = |h: &str| {
                 p.groups
                     .iter()
