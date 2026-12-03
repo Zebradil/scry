@@ -1,0 +1,43 @@
+---
+source: src/apply/progress.rs
+expression: log(false)
+---
+12:00:01 (run)  apply 4 hosts
+12:00:02 (run)  pre lock
+12:00:03 (run)    lock acquired
+12:00:04 (run)  pre lock ok
+12:00:05 node-a pre drain
+12:00:06 node-b waiting
+12:00:07 web-b  waiting
+12:00:08 node-a   node/node-a cordoned
+12:00:09 web-a  set profile
+12:00:10 node-a set profile
+12:00:11 web-a  activate switch
+12:00:12 web-a    ^[[31mrestarting nginx.service
+12:00:13 node-a activate boot
+12:00:14 node-a reboot
+12:00:15 web-a  verify
+12:00:16 node-a wait down
+12:00:17 web-a  verified
+12:00:18 node-a wait up
+12:00:19 node-a verify
+12:00:20 node-a post uncordon
+12:00:21 node-a   node/node-a uncordoned
+12:00:22 node-a verified
+12:00:23 node-b pre drain
+12:00:24 node-b set profile
+12:00:25 node-b activate boot
+12:00:26 node-b reboot
+12:00:27 node-b wait down
+12:00:28 node-b failed: did not go down within 120 s
+12:00:29 web-b  blocked by node-b
+12:00:30 (run)  post unlock
+12:00:31 (run)    error: lock not held
+12:00:32 (run)  post unlock failed: `unlock` failed (exit 1): error: lock not held
+12:00:33 (run)  finished
+
+post unlock  failed: `unlock` failed (exit 1): error: lock not held
+node-a       verified
+node-b       failed: did not go down within 120 s
+web-a        verified
+web-b        blocked by node-b
