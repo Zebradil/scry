@@ -13,12 +13,13 @@ use crate::apply::dry_activate;
 use crate::apply::hook::{self, Context};
 use crate::apply::impact::{self, Boot, Start};
 use crate::apply::policy;
-use crate::apply::types::{Fact, Impact, Phase, Policy, Prepared, Units};
+use crate::apply::types::{Fact, Impact, Phase, Policy, Prepared, RebootReason, Units};
 use crate::exec::{Command, Exec, ExecError, Output};
 use crate::report::{Configuration, Side};
 use crate::transport::machine::{Machine, Target};
 use crate::transport::script::Script;
 use crate::transport::ssh;
+use crate::tree::{Listed, parse_line};
 
 /// What the run hands over for one configuration whose review has ended.
 #[derive(Debug, Clone, Copy)]
@@ -58,33 +59,51 @@ pub fn sudo_refused(machine: &Machine, output: &Output) -> Option<String> {
 
 /// One round trip that reads the reboot-relevant entries of `/run/booted-system` and of `$1`,
 /// the boot ID and the failed units, each section after a `::scry <name>` line. With `$2` set
-/// to `dry-activate` it also reads both switch-inhibitor files and ends in `$1`'s
-/// `dry-activate`, its stdout sent to stderr with the rest of its output, so stdout holds only
-/// the sections and the exit status is `dry-activate`'s.
+/// to `dry-activate` it also reads the switch inhibitors and the init interface version of
+/// `/run/current-system` and `$1`, and ends in `$1`'s `dry-activate`, its stdout sent to stderr
+/// with the rest of its output, so stdout holds only the sections and the exit status is
+/// `dry-activate`'s.
+///
+/// Only commands spec 6.1 and 15.11 allow: a link target is `ls -ldn` output. A read that fails
+/// ends the script with `::scry failed <program> <status>` and its stderr, as
+/// [`crate::fetch::SCRIPT`] reports failures; an absent entry is an empty section.
 const READ: Script = Script::new(
     r#"new=$1
+nl="
+"
+unset QUOTING_STYLE BLOCK_SIZE LS_BLOCK_SIZE TIME_STYLE
+exec 3>&1
+try() {
+  e=$("$@" 2>&1 >&3)
+  s=$?
+  if [ $s -ne 0 ]; then
+    echo "::scry failed $1 $s"
+    printf "%s$nl" "$e"
+    exit 1
+  fi
+}
+link() {
+  echo "::scry $1"
+  if [ -L "$2" ]; then try ls -ldn "$2"; fi
+}
+text() {
+  echo "::scry $1"
+  if [ -e "$2" ]; then try cat "$2"; echo; fi
+}
 for side in booted new; do
   d=/run/booted-system
   if [ $side = new ]; then d=$new; fi
-  for f in kernel initrd kernel-modules systemd; do
-    echo "::scry $side $f"
-    readlink "$d/$f" 2>/dev/null
-  done
-  echo "::scry $side kernel-params"
-  cat "$d/kernel-params" 2>/dev/null
-  echo
+  for f in kernel initrd kernel-modules systemd; do link "$side $f" "$d/$f"; done
+  text "$side kernel-params" "$d/kernel-params"
 done
-echo "::scry boot-id"
-cat /proc/sys/kernel/random/boot_id 2>/dev/null
-echo "::scry failed-units"
-systemctl --failed --plain --no-legend --no-pager 2>/dev/null
+text boot-id /proc/sys/kernel/random/boot_id
+echo "::scry systemctl-failed"
+try systemctl --failed --plain --no-legend --no-pager
 if [ "$2" = dry-activate ]; then
-  echo "::scry current switch-inhibitors"
-  cat /run/current-system/switch-inhibitors 2>/dev/null
-  echo
-  echo "::scry new switch-inhibitors"
-  cat "$new/switch-inhibitors" 2>/dev/null
-  echo
+  for f in switch-inhibitors init-interface-version; do
+    text "current $f" "/run/current-system/$f"
+    text "new $f" "$new/$f"
+  done
   exec "$new/bin/switch-to-configuration" dry-activate >&2
 fi"#,
 );
@@ -106,10 +125,10 @@ pub async fn prepare(exec: &dyn Exec, job: &Job<'_>) -> Impact {
 async fn pending(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
     let command = READ.command(["/run/current-system", ""]);
     let output = bounded(job.timeout, exec.run(job.machine, command)).await?;
+    let reads = Reads::of(job.machine, &output.stdout)?;
     if let Some(error) = crate::fetch::unexplained(&output) {
         return Err(error.into());
     }
-    let reads = Reads::parse(&output.stdout);
     let reboot = impact::reboot_reasons(&reads.booted, &reads.new);
     if reboot.is_empty() {
         return Ok(Impact::Unchanged);
@@ -140,13 +159,20 @@ async fn steps(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
     if let Some(error) = sudo_refused(job.machine, &output) {
         bail!(error);
     }
+    let reads = Reads::of(job.machine, &output.stdout)?;
+    // `switch-to-configuration` refuses a new init interface with exit 100 before it lists
+    // any unit (spec 15.3): a reboot reason, not a failure.
+    let [current_init, new_init] = &reads.init_interface;
+    let init_changed = current_init != new_init;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.success() {
+    if !output.success() && !(init_changed && output.code == Some(100)) {
         bail!(dry_activate::error(&stderr));
     }
-    let reads = Reads::parse(&output.stdout);
     let units = dry_activate::units(&stderr);
     let mut reboot = impact::reboot_reasons(&reads.booted, &reads.new);
+    if init_changed {
+        reboot.push(RebootReason::InitInterface);
+    }
     let [current, next] = &reads.inhibitors;
     reboot.extend(impact::inhibitor_changes(current, next)?);
     let boot_id = reads.boot_id(job.machine)?;
@@ -261,12 +287,23 @@ struct Reads {
     new: Boot,
     /// `/run/current-system`'s and the new toplevel's; empty when absent or not read.
     inhibitors: [String; 2],
+    /// Like `inhibitors`.
+    init_interface: [String; 2],
     boot_id: String,
     failed_units: Vec<String>,
 }
 
 impl Reads {
-    fn parse(stdout: &[u8]) -> Self {
+    /// The sections of `stdout`, or the read that failed.
+    fn of(machine: &Machine, stdout: &[u8]) -> Result<Self> {
+        let (stdout, failure) = crate::fetch::split_failure(machine, stdout);
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        Self::parse(stdout)
+    }
+
+    fn parse(stdout: &[u8]) -> Result<Self> {
         let text = String::from_utf8_lossy(stdout);
         let mut sections: BTreeMap<&str, String> = BTreeMap::new();
         let mut current = None;
@@ -280,27 +317,38 @@ impl Reads {
             }
         }
         let get = |name: &str| sections.get(name).map_or("", |s| s.trim()).to_owned();
-        let boot = |side: &str| Boot {
-            kernel: get(&format!("{side} kernel")),
-            initrd: get(&format!("{side} initrd")),
-            kernel_modules: get(&format!("{side} kernel-modules")),
-            systemd: get(&format!("{side} systemd")),
-            kernel_params: get(&format!("{side} kernel-params")),
+        let link = |name: &str| -> Result<String> {
+            let line = get(name);
+            if line.is_empty() {
+                return Ok(line);
+            }
+            match parse_line(&line) {
+                Some((_, Listed::Link(target))) => Ok(target),
+                _ => bail!("unreadable `ls -ldn` line for {name}: {line}"),
+            }
         };
-        Self {
-            booted: boot("booted"),
-            new: boot("new"),
-            inhibitors: [
-                get("current switch-inhibitors"),
-                get("new switch-inhibitors"),
-            ],
+        let boot = |side: &str| -> Result<Boot> {
+            Ok(Boot {
+                kernel: link(&format!("{side} kernel"))?,
+                initrd: link(&format!("{side} initrd"))?,
+                kernel_modules: link(&format!("{side} kernel-modules"))?,
+                systemd: link(&format!("{side} systemd"))?,
+                kernel_params: get(&format!("{side} kernel-params")),
+            })
+        };
+        let pair = |name: &str| [get(&format!("current {name}")), get(&format!("new {name}"))];
+        Ok(Self {
+            booted: boot("booted")?,
+            new: boot("new")?,
+            inhibitors: pair("switch-inhibitors"),
+            init_interface: pair("init-interface-version"),
             boot_id: get("boot-id"),
-            failed_units: get("failed-units")
+            failed_units: get("systemctl-failed")
                 .lines()
                 .filter_map(|line| line.split_whitespace().next())
                 .map(str::to_owned)
                 .collect(),
-        }
+        })
     }
 
     /// Execution compares the boot ID after a reboot with this one, so prepare cannot go on

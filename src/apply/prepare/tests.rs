@@ -26,6 +26,15 @@ would restart the following units: nginx.service, sshd.service
 would start the following units: new-agent.service
 ";
 
+/// `switch-to-configuration`'s refusal of a new init interface, with exit 100.
+const INIT_WARNING: &str = "\
+Not checking switch inhibitors (action = dry-activate)
+Warning: the new NixOS configuration has an ‘init’ that is
+incompatible with the current configuration.  The new configuration
+won't take effect until you reboot the system.
+
+";
+
 const POLICY: &str = r#"{
   "groups": { "web": {
     "members": [ "web-a", "web-b" ],
@@ -113,17 +122,42 @@ fn reads(changes: &[(&str, &str)]) -> Vec<u8> {
     }
     sections.insert("boot-id".to_owned(), BOOT_ID.to_owned());
     sections.insert(
-        "failed-units".to_owned(),
+        "systemctl-failed".to_owned(),
         "old.service loaded failed failed Old\n".to_owned(),
     );
+    for side in ["current", "new"] {
+        sections.insert(
+            format!("{side} init-interface-version"),
+            "systemd".to_owned(),
+        );
+    }
     for &(name, value) in changes {
         sections.insert(name.to_owned(), value.to_owned());
     }
     sections
         .into_iter()
-        .map(|(name, value)| format!("::scry {name}\n{value}\n"))
+        .map(|(name, value)| format!("::scry {name}\n{}\n", ls(&name, &value)))
         .collect::<String>()
         .into_bytes()
+}
+
+/// A link section's value as `ls -ldn` prints the link; any other value as it is.
+fn ls(name: &str, value: &str) -> String {
+    let Some((side, entry)) = name.split_once(' ') else {
+        return value.to_owned();
+    };
+    let dir = match side {
+        "booted" => "/run/booted-system",
+        _ => NEW,
+    };
+    let link = ["kernel", "initrd", "kernel-modules", "systemd"].contains(&entry);
+    if !link || !value.starts_with('/') {
+        return value.to_owned();
+    }
+    format!(
+        "lrwxrwxrwx 1 0 0 {} Jan  1  1970 {dir}/{entry} -> {value}",
+        value.len()
+    )
 }
 
 /// A new kernel and a changed `dbus` inhibitor, plus one that only the new system has.
@@ -150,6 +184,15 @@ fn inspect(fake: Fake, machine: Machine, output: Output) -> Fake {
 fn dry_ok(stdout: Vec<u8>) -> Output {
     let mut output = ok(stdout);
     output.stderr = DRY.as_bytes().to_vec();
+    output
+}
+
+/// The read script's stdout when `program` failed during the reads: sections so far, then
+/// the failure frame; the script then exits 1.
+fn read_failed(program: &str, stderr: &str) -> Output {
+    let mut output = exit(1, "");
+    output.stdout =
+        format!("::scry booted kernel\n::scry failed {program} 1\n{stderr}\n").into_bytes();
     output
 }
 
@@ -260,7 +303,7 @@ async fn failed_steps_fail_prepare() {
     let machine = remote("deploy@web-b");
     let lacks =
         "error: cannot add path '/nix/store/x' because it lacks a signature by a trusted key";
-    let cases: [(Output, Output, &str); 5] = [
+    let cases: [(Output, Output, &str); 9] = [
         (
             exit(1, format!("copying 1 paths...\n{lacks}\n")),
             dry_ok(inspected()),
@@ -298,6 +341,33 @@ async fn failed_steps_fail_prepare() {
             dry_ok(reads(&[("boot-id", "")])),
             "no boot ID read on deploy@web-b",
         ),
+        (
+            ok(""),
+            read_failed("ls", "ls: /run/booted-system/kernel: Permission denied"),
+            "`ls` failed (exit 1): ls: /run/booted-system/kernel: Permission denied",
+        ),
+        (
+            ok(""),
+            read_failed(
+                "systemctl",
+                "Failed to connect to bus: No such file or directory",
+            ),
+            "`systemctl` failed (exit 1): Failed to connect to bus: No such file or directory",
+        ),
+        (
+            ok(""),
+            dry_ok(reads(&[("new kernel", "garbage")])),
+            "unreadable `ls -ldn` line for new kernel: garbage",
+        ),
+        (
+            ok(""),
+            {
+                let mut output = exit(100, INIT_WARNING);
+                output.stdout = inspected();
+                output
+            },
+            "won't take effect until you reboot the system.",
+        ),
     ];
     for (copied, inspection, error) in cases {
         let fake = hooks(copy(
@@ -307,6 +377,30 @@ async fn failed_steps_fail_prepare() {
         let impact = run_done(&fake, "web-b", &machine).await;
         assert_eq!(impact, Impact::PrepareFailed(error.to_owned()));
     }
+}
+
+/// A new init interface: `dry-activate` exits 100 without unit lists, which is a reboot reason
+/// that withholds `switch`, not a failure.
+#[tokio::test]
+async fn new_init_interface_is_a_reboot_reason() {
+    let machine = remote("root@web-a");
+    let mut output = exit(100, INIT_WARNING);
+    output.stdout = reads(&[
+        ("new kernel", NEW_KERNEL),
+        ("current init-interface-version", ""),
+        ("new init-interface-version", "systemd"),
+    ]);
+    let fake = hooks(copy(inspect(Fake::new(), machine.clone(), output), ok("")));
+    let impact = run_done(&fake, "web-a", &machine).await;
+    let Impact::Prepared(prepared) = &impact else {
+        panic!("{impact:?}");
+    };
+    assert_eq!(
+        prepared.reboot,
+        [RebootReason::Kernel, RebootReason::InitInterface]
+    );
+    assert!(prepared.units.is_empty());
+    assert_eq!(impact.actions(), [Action::Reboot, Action::Boot]);
 }
 
 #[tokio::test]
@@ -429,6 +523,19 @@ async fn no_changes_hosts_get_the_pending_reboot_read() {
     let fake = pending_read(Fake::new(), machine.clone(), reads(&[]));
     assert_eq!(run(&fake, &no_changes, &machine).await, Impact::Unchanged);
 
+    let failed = read_failed(
+        "systemctl",
+        "Failed to connect to bus: No such file or directory",
+    );
+    let fake = Fake::new().rule(move |_, _| Some(failed.clone()));
+    assert_eq!(
+        run(&fake, &no_changes, &machine).await,
+        Impact::PrepareFailed(
+            "`systemctl` failed (exit 1): Failed to connect to bus: No such file or directory"
+                .to_owned()
+        )
+    );
+
     let params = reads(&[(
         "new kernel-params",
         "loglevel=4 lsm=landlock,yama,bpf quiet",
@@ -494,47 +601,67 @@ async fn root_wrapper_uses_sudo_only_when_not_root() {
     );
 }
 
-/// [`READ`] run by `sh` here against a stand-in toplevel: the new side's sections, and
-/// `dry-activate`'s stdout and stderr both on stderr. Nothing is asserted about this machine's
-/// own `/run/booted-system`, which may or may not exist.
+/// [`READ`] run by `sh` here against a stand-in toplevel, with a stand-in `systemctl` first on
+/// `PATH`: the new side's sections, and `dry-activate`'s stdout and stderr both on stderr.
+/// Nothing is asserted about this machine's own `/run/booted-system`, which may or may not
+/// exist.
 #[tokio::test]
 async fn read_script_sections() {
     let dir = tempfile::tempdir().unwrap();
-    let top = dir.path();
-    std::fs::create_dir(top.join("bin")).unwrap();
+    let top = dir.path().join("toplevel");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(top.join("bin")).unwrap();
+    std::fs::create_dir(&bin).unwrap();
     std::os::unix::fs::symlink(NEW_KERNEL, top.join("kernel")).unwrap();
     std::fs::write(top.join("kernel-params"), "loglevel=4 quiet").unwrap();
     std::fs::write(top.join("switch-inhibitors"), r#"{"dbus":"x"}"#).unwrap();
+    std::fs::write(top.join("init-interface-version"), "systemd").unwrap();
     crate::exec::write_script(
         &top.join("bin/switch-to-configuration"),
         "#!/bin/sh\necho \"Not checking switch inhibitors (action = $1)\"\n\
          echo 'would restart the following units: a.service' >&2\nexit 4\n",
     );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let top = top.to_str().unwrap();
     let exec = crate::exec::process::Process::from_env().unwrap();
+    let run = |args: [&str; 2], systemctl: &str| {
+        crate::exec::write_script(&bin.join("systemctl"), &format!("#!/bin/sh\n{systemctl}\n"));
+        let mut command = READ.command(args);
+        command.env = vec![("PATH".to_owned(), path.clone())];
+        let exec = &exec;
+        async move { exec.run(&Machine::Local, command).await.unwrap() }
+    };
+    let units = "echo \"old.service loaded failed failed Old\"";
 
-    let output = exec
-        .run(&Machine::Local, READ.command([top, "dry-activate"]))
-        .await
-        .unwrap();
+    let output = run([top, "dry-activate"], units).await;
     assert_eq!(output.code, Some(4));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "Not checking switch inhibitors (action = dry-activate)\n\
          would restart the following units: a.service\n"
     );
-    let reads = Reads::parse(&output.stdout);
+    let reads = Reads::of(&Machine::Local, &output.stdout).unwrap();
     assert_eq!(reads.new.kernel, NEW_KERNEL);
     assert_eq!(reads.new.initrd, "");
     assert_eq!(reads.new.kernel_params, "loglevel=4 quiet");
     assert_eq!(reads.inhibitors[1], r#"{"dbus":"x"}"#);
+    assert_eq!(reads.init_interface[1], "systemd");
+    assert_eq!(reads.failed_units, ["old.service"]);
 
-    let output = exec
-        .run(&Machine::Local, READ.command([top, ""]))
-        .await
-        .unwrap();
+    let output = run([top, ""], units).await;
     assert!(output.success());
-    let reads = Reads::parse(&output.stdout);
+    let reads = Reads::of(&Machine::Local, &output.stdout).unwrap();
     assert_eq!(reads.new.kernel, NEW_KERNEL);
     assert_eq!(reads.inhibitors, [String::new(), String::new()]);
+
+    let output = run(
+        [top, "dry-activate"],
+        "echo 'Failed to connect to bus' >&2; exit 1",
+    )
+    .await;
+    let error = Reads::of(&Machine::Local, &output.stdout).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "`systemctl` failed (exit 1): Failed to connect to bus"
+    );
 }
