@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 
-use crate::apply::types::{Group, Impact, Policy, RebootReason, Units};
+use crate::apply::types::{Impact, RebootReason, Units};
 use crate::report::{ClosureKind, Configuration, Status};
 
 /// Critical whatever the policy says (spec 15.4).
@@ -106,27 +106,6 @@ pub fn inhibitor_changes(current: &str, new: &str) -> Result<Vec<RebootReason>> 
         .collect())
 }
 
-/// The group `host` is a member of.
-pub(crate) fn group<'a>(policy: &'a Policy, host: &str) -> Option<&'a Group> {
-    policy
-        .groups
-        .values()
-        .find(|group| group.members.iter().any(|m| m == host))
-}
-
-/// The built-in set plus the policy's `criticalUnits` for the run, `host`'s group and `host`.
-pub fn critical_units(policy: &Policy, host: &str) -> Vec<String> {
-    let group = group(policy, host).map(|g| &g.critical_units);
-    let own = policy.hosts.get(host).map(|h| &h.critical_units);
-    BUILT_IN_CRITICAL
-        .iter()
-        .map(|&u| u.to_owned())
-        .chain(policy.critical_units.iter().cloned())
-        .chain(group.into_iter().flatten().cloned())
-        .chain(own.into_iter().flatten().cloned())
-        .collect()
-}
-
 /// The units of `stop` and `restart` that are in `critical`, then `systemd` for a systemd
 /// restart: what the approval view shows red.
 pub fn critical(units: &Units, critical: &[String]) -> Vec<String> {
@@ -145,7 +124,7 @@ pub fn critical(units: &Units, critical: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apply::types::{Class, HostPolicy, Prepared};
+    use crate::apply::types::{Class, Prepared};
     use crate::report::{Files, Packages, Rebuilt, Sections, Source};
 
     fn review(status: Status, kind: ClosureKind, target: Option<&str>) -> Configuration {
@@ -288,29 +267,8 @@ mod tests {
     }
 
     #[test]
-    fn critical_units_merge_every_level() {
-        let policy: Policy = serde_json::from_str(
-            r#"{
-              "criticalUnits": [ "run.service" ],
-              "groups": { "nodes": { "members": [ "node-a" ], "criticalUnits": [ "k3s.service" ] } },
-              "hosts": { "node-a": { "criticalUnits": [ "etcd.service" ] } }
-            }"#,
-        )
-        .unwrap();
-        let node = critical_units(&policy, "node-a");
-        assert_eq!(node[..6], BUILT_IN_CRITICAL.map(str::to_owned));
-        assert_eq!(node[6..], ["run.service", "k3s.service", "etcd.service"]);
-        assert_eq!(critical_units(&policy, "web-a")[6..], ["run.service"]);
-        let mut hosts_only = Policy::default();
-        hosts_only
-            .hosts
-            .insert("web-a".to_owned(), HostPolicy::default());
-        assert_eq!(critical_units(&hosts_only, "web-a").len(), 6);
-    }
-
-    #[test]
     fn critical_picks_stopped_and_restarted_units_and_systemd() {
-        let critical_set = critical_units(&Policy::default(), "web-a");
+        let critical_set = BUILT_IN_CRITICAL.map(str::to_owned);
         let units = Units {
             stop: vec!["dbus.service".to_owned()],
             restart: vec!["nginx.service".to_owned(), "sshd.service".to_owned()],

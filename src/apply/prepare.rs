@@ -12,7 +12,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crate::apply::dry_activate;
 use crate::apply::hook::{self, Context};
 use crate::apply::impact::{self, Boot, Start};
-use crate::apply::types::{Fact, Impact, Phase, Policy, Prepared, Timeouts, Units};
+use crate::apply::policy;
+use crate::apply::types::{Fact, Impact, Phase, Policy, Prepared, Units};
 use crate::exec::{Command, Exec, ExecError, Output};
 use crate::report::{Configuration, Side};
 use crate::transport::machine::Machine;
@@ -151,7 +152,7 @@ async fn steps(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
     let facts = check_hooks(exec, job, &new.path, &units).await?;
     let critical = impact::critical(
         &units,
-        &impact::critical_units(job.policy, &job.review.name),
+        &policy::host_critical_units(job.policy, &job.review.name),
     );
     Ok(Impact::Prepared(Box::new(Prepared {
         pending: false,
@@ -193,8 +194,7 @@ async fn copy(exec: &dyn Exec, machine: &Machine, new: &Side) -> Result<()> {
     Ok(())
 }
 
-/// The check hooks of the host's group, then the host's own, in order; each non-empty trimmed
-/// stdout becomes a fact.
+/// The host's check hooks in order; each non-empty trimmed stdout becomes a fact.
 async fn check_hooks(
     exec: &dyn Exec,
     job: &Job<'_>,
@@ -202,23 +202,9 @@ async fn check_hooks(
     units: &Units,
 ) -> Result<Vec<Fact>> {
     let name = job.review.name.as_str();
-    let group = impact::group(job.policy, name);
-    let own = job.policy.hosts.get(name);
-    let hooks = group
-        .map(|g| &g.hooks.check)
-        .into_iter()
-        .chain(own.map(|h| &h.hooks.check))
-        .flatten();
-    let timeout = [
-        own.and_then(|h| h.timeouts.hook),
-        group.and_then(|g| g.timeouts.hook),
-        job.policy.timeouts.hook,
-        Timeouts::DEFAULT.hook,
-    ]
-    .into_iter()
-    .flatten()
-    .next()
-    .unwrap_or_default();
+    let timeout = policy::host_timeouts(job.policy, name)
+        .hook
+        .unwrap_or_default();
     let context = Context::Host {
         host: name,
         machine: job.machine,
@@ -228,7 +214,7 @@ async fn check_hooks(
         units,
     };
     let mut facts = Vec::new();
-    for check in hooks {
+    for check in policy::host_hooks(job.policy, name, Phase::Check) {
         // Prepare runs while the TUI owns the terminal: there is no log for the lines to go to.
         let (lines, _) = tokio::sync::mpsc::unbounded_channel();
         let stdout = hook::run(exec, check, &context, Duration::from_secs(timeout), lines).await?;
