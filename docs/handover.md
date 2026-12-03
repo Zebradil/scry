@@ -30,10 +30,13 @@ spec is [`spec.md`](spec.md).
   `RebootReason::InitInterface` (spec 15.3/15.4 amended), and per-host policy helpers in
   `apply::policy` (`group_of`, `host_timeouts`, `host_hooks`, `host_critical_units`) for M15.
   znix PR #322 (`scryRollout`) is open for the user.
-- Wave 2 done (2026-12-04): M15 and M16 reviewed, fixed, merged. M17 (`.worktrees/wt-261204-000923-m17-wiring`)
-  reviewed by both; fix round running (policy read after selection, duplicate names across flake
-  sets, permit-free final impacts, pending signal before run-level `pre` hooks, tests). Then M18
-  with the user.
+- Wave 2 and 3 done (2026-12-04): M15, M16 and M17 reviewed by Claude and Gemini, fixed and
+  merged into the integration branch. M11–M17 are done; next is M18 with the user at the
+  keyboard: real-fleet acceptance (11.1 check 11), staged, from the main session as one
+  reviewable script, recorded as ADR 0160 with generic names. It needs znix PR #322 merged
+  (or its branch used as the flake), and checks what the fake seam could not: the inspection
+  script under real `sudo`, `systemd-run --pipe`, real `dry-activate`/sops-nix lines, reboot and
+  reconnect, IPv6 store URLs, sudo-rs wording, transient-unit `not-found` after success.
 - Review runner: `cursor-review.sh <worktree> <milestone> "<sections>" <base>` in the session
   scratchpad wraps cursor-agent with the review brief; if the scratchpad is gone, rebuild it from
   the review steps below plus the model flag above.
