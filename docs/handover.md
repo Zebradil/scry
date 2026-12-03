@@ -45,8 +45,24 @@ spec is [`spec.md`](spec.md).
      unused ones when spawning (needs an `env_remove` on `exec::Command`, or `env -u`).
   6. low: untested: group-then-host check-hook fact order, `timeouts.hook` precedence, a
      hanging pending-reboot read.
-  Open spec question from M12: `switch-to-configuration` exits 100 when the init interface
-  version changes; 15.3 makes that `prepare failed`, though the host only needs a reboot.
+  Claude's M12 review (done; probes in the session scratchpad `probes-M12-claude/`):
+  1. medium: init-interface change: `dry-activate` and `switch` exit 100 before any unit list
+     (nixpkgs `main.rs:1863-1878`), `boot` exits 0 first. Reading: a reboot reason, `switch`
+     withheld as for inhibitors; READ compares `init-interface-version` of
+     `/run/current-system` and the new toplevel, prepare accepts exit 100 when they differ.
+     Needs a `RebootReason` variant in `apply::types` (on the integration branch, between
+     waves) and a 15.3/15.4 amendment. The orchestrator takes this reading unless the user objects.
+  2. medium: same as Gemini 1 and 3: reads silence errors and record no status. Use
+     `::scry failed <prog> <status>` frames as `fetch::SCRIPT` does, `[ -L ]`/`[ -e ]` for absence,
+     and `fetch::split_failure`.
+  3. low: offline matched by error prefix; add a test from a fake 255 through to `Offline`.
+  4. low: `hook.rs:101-110`: a failing hook with no output prints nothing after the colon;
+     fall back to `no output`.
+  5. low: hook-timeout merge order untested (paused-clock test, group and host timeouts).
+  6. low, plausible: sudo-rs refusal wording unverified (check in M18).
+  7. low, plausible: `ssh-ng://::1` needs brackets for IPv6 targets.
+  Shared helper before M15: move `impact::group` and the timeout merge (`prepare.rs:212-221`)
+  into `apply::policy` as `group_of`, `host_timeouts`, `host_hooks`, once M11 is merged.
 - Review runner: `cursor-review.sh <worktree> <milestone> "<sections>" <base>` in the session
   scratchpad wraps cursor-agent with the review brief; if the scratchpad is gone, rebuild it from
   the review steps below plus the model flag above.
