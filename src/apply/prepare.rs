@@ -16,7 +16,7 @@ use crate::apply::policy;
 use crate::apply::types::{Fact, Impact, Phase, Policy, Prepared, Units};
 use crate::exec::{Command, Exec, ExecError, Output};
 use crate::report::{Configuration, Side};
-use crate::transport::machine::Machine;
+use crate::transport::machine::{Machine, Target};
 use crate::transport::script::Script;
 use crate::transport::ssh;
 
@@ -26,6 +26,8 @@ pub struct Job<'a> {
     pub review: &'a Configuration,
     /// Where the configuration is activated: its target, or this machine.
     pub machine: &'a Machine,
+    /// Where the review found the new side: this machine, or `machine` when it was built there.
+    pub new_machine: &'a Machine,
     pub policy: &'a Policy,
     /// `--timeout`: bounds the inspection and the pending-reboot read.
     pub timeout: Duration,
@@ -131,7 +133,7 @@ async fn steps(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
         .new
         .as_ref()
         .context("the review has no new side")?;
-    copy(exec, job.machine, new).await?;
+    copy(exec, job, new).await?;
 
     let command = as_root(READ.command([new.path.as_str(), "dry-activate"]));
     let output = bounded(job.timeout, exec.run(job.machine, command)).await?;
@@ -169,11 +171,11 @@ async fn steps(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
 /// `nix copy` on this machine to the target, unless the new side already lives there
 /// (`buildOnTarget`, or a configuration without a target). Its own `ssh` rides the run's
 /// connection through `NIX_SSHOPTS`; no timeout, like a build.
-async fn copy(exec: &dyn Exec, machine: &Machine, new: &Side) -> Result<()> {
-    let Machine::Remote(remote) = machine else {
+async fn copy(exec: &dyn Exec, job: &Job<'_>, new: &Side) -> Result<()> {
+    let Machine::Remote(remote) = job.machine else {
         return Ok(());
     };
-    if new.location == machine.location() {
+    if job.new_machine == job.machine {
         return Ok(());
     }
     let options = exec.ssh_options(remote).await?;
@@ -185,13 +187,25 @@ async fn copy(exec: &dyn Exec, machine: &Machine, new: &Side) -> Result<()> {
             "copy",
             "--substitute-on-destination",
             "--to",
-            &format!("ssh-ng://{}", remote.target),
+            &store_url(&remote.target),
             &new.path,
         ],
     );
     command.env = vec![("NIX_SSHOPTS".to_owned(), ssh::join_nix_sshopts(&options))];
     crate::source::success("nix", exec.run(&Machine::Local, command).await?)?;
     Ok(())
+}
+
+/// `ssh-ng://<target>`, an IPv6 address in brackets as a URL needs it.
+fn store_url(target: &Target) -> String {
+    let target = target.as_str();
+    let (user, host) = target.rsplit_once('@').unwrap_or(("", target));
+    let at = if user.is_empty() { "" } else { "@" };
+    if host.contains(':') {
+        format!("ssh-ng://{user}{at}[{host}]")
+    } else {
+        format!("ssh-ng://{target}")
+    }
 }
 
 /// The host's check hooks in order; each non-empty trimmed stdout becomes a fact.

@@ -186,11 +186,28 @@ fn hooks(fake: Fake) -> Fake {
     })
 }
 
+/// Prepares `review` with its new side on the machine it is activated on.
 async fn run(fake: &Fake, review: &Configuration, machine: &Machine) -> Impact {
+    run_built_on(fake, review, machine, machine).await
+}
+
+/// Prepares a `done` review of `name` whose new side was built on this machine.
+async fn run_done(fake: &Fake, name: &str, machine: &Machine) -> Impact {
+    let review = review(name, machine, done(), &Machine::Local);
+    run_built_on(fake, &review, machine, &Machine::Local).await
+}
+
+async fn run_built_on(
+    fake: &Fake,
+    review: &Configuration,
+    machine: &Machine,
+    new_machine: &Machine,
+) -> Impact {
     let policy = policy();
     let job = Job {
         review,
         machine,
+        new_machine,
         policy: &policy,
         timeout: Duration::from_secs(60),
     };
@@ -209,12 +226,7 @@ async fn root_and_non_root_targets_prepare_alike() {
             inspect(Fake::new(), machine.clone(), dry_ok(inspected())),
             ok(""),
         ));
-        let impact = run(
-            &fake,
-            &review(name, &machine, done(), &Machine::Local),
-            &machine,
-        )
-        .await;
+        let impact = run_done(&fake, name, &machine).await;
         let expected = Prepared {
             pending: false,
             units: Units {
@@ -292,12 +304,7 @@ async fn failed_steps_fail_prepare() {
             inspect(Fake::new(), machine.clone(), inspection),
             copied,
         ));
-        let impact = run(
-            &fake,
-            &review("web-b", &machine, done(), &Machine::Local),
-            &machine,
-        )
-        .await;
+        let impact = run_done(&fake, "web-b", &machine).await;
         assert_eq!(impact, Impact::PrepareFailed(error.to_owned()));
     }
 }
@@ -315,12 +322,7 @@ async fn failing_check_hook_fails_prepare() {
         &[],
         exit(1, "builder-a has 3 builds running\n"),
     );
-    let impact = run(
-        &fake,
-        &review("web-a", &machine, done(), &Machine::Local),
-        &machine,
-    )
-    .await;
+    let impact = run_done(&fake, "web-a", &machine).await;
     assert_eq!(
         impact,
         Impact::PrepareFailed("`idle` failed (exit 1): builder-a has 3 builds running".to_owned())
@@ -331,12 +333,7 @@ async fn failing_check_hook_fails_prepare() {
 async fn inspection_is_bounded_by_the_timeout() {
     let machine = remote("root@web-a");
     let fake = copy(Fake::new(), ok("")).hang(|m, _| matches!(m, Machine::Remote(_)));
-    let impact = run(
-        &fake,
-        &review("web-a", &machine, done(), &Machine::Local),
-        &machine,
-    )
-    .await;
+    let impact = run_done(&fake, "web-a", &machine).await;
     assert_eq!(
         impact,
         Impact::PrepareFailed("timeout after 60 s".to_owned())
@@ -367,6 +364,29 @@ async fn new_side_in_place_skips_the_copy() {
             vec![Action::Switch, Action::Boot, Action::Reboot]
         };
         assert_eq!(impact.actions(), offered);
+    }
+}
+
+/// A target whose ssh alias reads `local` is still a target: a new side built here goes there.
+#[tokio::test]
+async fn target_named_local_gets_the_copy() {
+    let machine = remote("local");
+    let fake = copy(Fake::new(), exit(1, "error: copy refused\n"));
+    assert_eq!(
+        run_done(&fake, "web-a", &machine).await,
+        Impact::PrepareFailed("`nix` failed (exit 1): error: copy refused".to_owned())
+    );
+}
+
+#[test]
+fn store_urls_bracket_ipv6_addresses() {
+    for (target, url) in [
+        ("web-a", "ssh-ng://web-a"),
+        ("root@web-a", "ssh-ng://root@web-a"),
+        ("::1", "ssh-ng://[::1]"),
+        ("root@fe80::1", "ssh-ng://root@[fe80::1]"),
+    ] {
+        assert_eq!(store_url(&target.parse().unwrap()), url);
     }
 }
 
