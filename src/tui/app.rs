@@ -8,9 +8,11 @@ use std::rc::Rc;
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
+use super::approval::{self, Approval};
 use super::inspect::Inspect;
 use super::rows::{self, Key, Row, Shape};
 use super::{Finished, Options, osc52};
+use crate::apply::types::Impact;
 use crate::render::text;
 use crate::render::view::{self, Color, Kind, Node, Span, Style};
 use crate::report::{Configuration, FileChange, Mode, SharedChange, SharedItem, Status};
@@ -87,9 +89,10 @@ pub struct Areas {
     pub bottom: Rect,
 }
 
-/// One left-pane row: index (`1`–`9`, or empty), name, status.
+/// One left-pane row: index (`1`–`9`, or empty), checkbox (apply mode only), name, status.
 pub struct ListRow {
     pub index: String,
+    pub checkbox: &'static str,
     pub name: String,
     pub status: Vec<Span>,
 }
@@ -121,8 +124,11 @@ pub struct App {
     pub quit: bool,
     /// Terminal width and height.
     pub size: (u16, u16),
-    /// Counts [`App::arrive`] calls, so the rows cache sees a replaced configuration.
-    arrivals: usize,
+    /// Apply mode's state, beside the report (ADR 0080); `None` in review mode.
+    pub approval: Option<Approval>,
+    /// Counts changes to what the rows show beyond [`RowsKey`]'s other fields: arrivals,
+    /// prepare results, checkboxes and actions.
+    changes: usize,
     /// [`App::rows`] by its inputs: building them is the costly part of a key press.
     rows_cache: RefCell<Option<(RowsKey, Rc<Vec<Row>>)>>,
 }
@@ -131,7 +137,7 @@ pub struct App {
 #[derive(PartialEq)]
 struct RowsKey {
     selected: usize,
-    arrivals: usize,
+    changes: usize,
     filter: String,
     tree: bool,
     open: HashMap<Key, bool>,
@@ -159,7 +165,8 @@ impl App {
             clipboard: None,
             quit: false,
             size: (80, 24),
-            arrivals: 0,
+            approval: None,
+            changes: 0,
             rows_cache: RefCell::new(None),
         }
     }
@@ -178,7 +185,18 @@ impl App {
                 received.insert(at, configuration);
             }
             app.shared = shared::shared(&app.received);
-            app.arrivals += 1;
+            app.changes += 1;
+        });
+        self.settle();
+    }
+
+    /// Prepare ended for a configuration: its checkbox, impact and Activation block show.
+    pub fn prepared(&mut self, name: String, impact: Impact) {
+        self.keeping_cursor(|app| {
+            if let Some(approval) = &mut app.approval {
+                approval.prepared(name, impact);
+                app.changes += 1;
+            }
         });
         self.settle();
     }
@@ -257,8 +275,10 @@ impl App {
     }
 
     pub fn list(&self) -> Vec<ListRow> {
+        let blank = if self.approval.is_some() { "    " } else { "" };
         let all = self.has_all().then(|| ListRow {
             index: String::new(),
+            checkbox: blank,
             name: "All".into(),
             status: vec![span(format!("{} shared", self.shared.len()), PLAIN)],
         });
@@ -268,17 +288,28 @@ impl App {
             } else {
                 String::new()
             },
+            checkbox: match &self.approval {
+                Some(a) => approval::checkbox(a.host(name)),
+                None => "",
+            },
             name: view::escape(name),
             status: self.status(i),
         });
         all.into_iter().chain(configurations).collect()
     }
 
-    /// The status column of spec 8.4's table.
+    /// The status column of spec 8.4's table; in apply mode, the impact once prepare has ended
+    /// (spec 15.7).
     fn status(&self, index: usize) -> Vec<Span> {
         let Some(c) = self.configuration(index) else {
             return vec![span("fetching…", DIM)];
         };
+        if let Some(approval) = &self.approval {
+            return match approval.host(&c.name) {
+                Some(host) => approval::status(&host.impact),
+                None => vec![span("preparing…", DIM)],
+            };
+        }
         match &c.status {
             Status::Done(s) => {
                 let (old, new) = (s.packages.size_old, s.packages.size_new);
@@ -304,13 +335,17 @@ impl App {
     pub fn areas(&self) -> Areas {
         let (width, height) = self.size;
         let list = self.list();
-        let name = list.iter().map(|r| r.name.width()).max().unwrap_or(0);
+        let name = list
+            .iter()
+            .map(|r| r.checkbox.len() + r.name.width())
+            .max()
+            .unwrap_or(0);
         let status = list
             .iter()
             .map(|r| spans_width(&r.status))
             .max()
             .unwrap_or(0);
-        // Borders, `> 1 `, the name, two spaces, the status.
+        // Borders, `> 1 `, the checkbox and name, two spaces, the status.
         let wanted = 2 + 4 + name + 2 + status;
         let list_width = wanted.min(usize::from(width) / 3);
         let list_width = u16::try_from(list_width).unwrap_or(width);
@@ -362,7 +397,7 @@ impl App {
     pub fn rows(&self) -> Rc<Vec<Row>> {
         let key = RowsKey {
             selected: self.selected,
-            arrivals: self.arrivals,
+            changes: self.changes,
             filter: self.filter.clone(),
             tree: self.tree,
             open: self.views[self.selected].open.clone(),
@@ -384,7 +419,17 @@ impl App {
             Entry::Configuration(i) => match self.configuration(i) {
                 None => vec![note("fetching…")],
                 Some(c) => {
-                    view::configuration(&self.mode, &self.shared, c, self.options.word_highlight)
+                    let mut nodes = view::configuration(
+                        &self.mode,
+                        &self.shared,
+                        c,
+                        self.options.word_highlight,
+                    );
+                    if let Some(approval) = &self.approval {
+                        // Above the sections, below the configuration's header.
+                        nodes.insert(1, approval::activation(approval.host(&c.name)));
+                    }
+                    nodes
                 }
             },
         };
@@ -458,6 +503,15 @@ impl App {
             self.quit = true;
             return;
         }
+        // While armed, `a` confirms and any other key only cancels.
+        if let Some(approval) = self.approval.as_mut().filter(|a| a.armed) {
+            approval.armed = false;
+            if key.code == KeyCode::Char('a') && !ctrl && !key.alt {
+                approval.confirmed = true;
+                self.quit = true;
+            }
+            return;
+        }
         if let Some(text) = &mut self.editing {
             match key.code {
                 KeyCode::Enter => {
@@ -482,6 +536,7 @@ impl App {
             return;
         }
         let detail = self.focus == Focus::Detail;
+        let apply = self.approval.is_some();
         match key.code {
             KeyCode::Char('d') if ctrl => self.half(true),
             KeyCode::Char('u') if ctrl => self.half(false),
@@ -500,6 +555,9 @@ impl App {
             KeyCode::Char('h') if detail => self.left(),
             KeyCode::Char('l') if detail => self.expand(),
             KeyCode::Enter | KeyCode::Char(' ') if detail => self.toggle(),
+            KeyCode::Char(' ') if apply => self.check(),
+            KeyCode::Char('o') if apply => self.cycle(),
+            KeyCode::Char('a') if apply => self.arm(),
             KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
                 self.focus = Focus::Detail;
             }
@@ -708,6 +766,53 @@ impl App {
             let key = key.clone();
             self.view().open.insert(key, false);
             self.view().cursor = parent;
+        }
+    }
+
+    /// The configuration name of the selected entry; `None` on All.
+    fn selected_name(&self) -> Option<String> {
+        match self.entry(self.selected) {
+            Entry::All => None,
+            Entry::Configuration(i) => self.names.get(i).cloned(),
+        }
+    }
+
+    /// Space in the list, apply mode: toggle the selected host's checkbox.
+    fn check(&mut self) {
+        if let (Some(name), Some(approval)) = (self.selected_name(), &mut self.approval) {
+            approval.toggle(&name);
+            self.changes += 1;
+        }
+    }
+
+    /// `o`: the selected host's next action, named in the notice since the list shows the
+    /// class.
+    fn cycle(&mut self) {
+        if let (Some(name), Some(approval)) = (self.selected_name(), &mut self.approval)
+            && let Some(action) = approval.cycle(&name)
+        {
+            self.notice = Some(format!(
+                "{}: {}",
+                view::escape(&name),
+                approval::action_name(action)
+            ));
+            self.changes += 1;
+        }
+    }
+
+    /// `a`: arm, then confirm with a second `a`; only once every configuration's prepare has
+    /// ended, and with a host checked (spec 15.7).
+    fn arm(&mut self) {
+        let Some(approval) = &mut self.approval else {
+            return;
+        };
+        if self.names.iter().any(|n| approval.host(n).is_none()) {
+            self.notice = Some("still preparing".into());
+        } else if approval.chosen().is_empty() {
+            self.notice = Some("nothing to apply".into());
+        } else {
+            approval.armed = true;
+            self.notice = Some("press a again to apply, any other key cancels".into());
         }
     }
 
