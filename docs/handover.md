@@ -18,9 +18,54 @@ spec is [`spec.md`](spec.md).
 - Next: wave 1, M11–M14 in parallel, plus the fleet's `scryRollout` output in the fleet
   repository (its own worktree there; not tracked in this roadmap). Then wave 2 (M15, M16), wave
   3 (M17), and M18 with the user at the keyboard.
-- Before wave 1, ask the user the kickoff questions once and save the answers: where work lands
-  (M0–M9 were squash-merged without approval; same again?), when to call them in, model and
-  effort, and that committed records use generic host names (the repository is public).
+- Kickoff answers (2026-12-03): apply milestones land on the integration branch
+  `wt/261203-184255-apply-mode`, each milestone branch merged with `--no-ff` so its commits stay;
+  the user fast-forwards `main` to it when all are done (no per-milestone PRs). Every milestone
+  gets a cursor-agent review (`cursor-agent -p --mode ask --trust --model gemini-4-neon-high`, run
+  by the orchestrator in the milestone worktree) besides the Claude review subagent. Call the user
+  only for real blockers. Opus; effort xhigh for M11, M12, M15, high otherwise. Committed records
+  use generic host names. The fleet's `scryRollout` is a PR in znix, left open for the user.
+- Wave 1 (2026-12-03): M13 and M14 reviewed (Claude and Gemini), fixed and merged into the
+  integration branch; their worktrees are removed. znix PR #322 (`scryRollout`) is open for the
+  user. M11 merged after its fix round
+  (GC-root `path`-context hooks, `builtins.currentSystem` instead of `nix config show system`,
+  non-string hooks, narrower missing-attribute match, offender paths for bad numbers, build
+  stderr tail, tests). M12 (`.worktrees/wt-261203-184256-m12-prepare`): implemented; Claude
+  review pending at the usage-limit pause; Gemini's findings, not yet sent to an implementer:
+  1. medium: the inspection script uses `readlink` (outside 6.1/15.11's commands) with
+     `2>/dev/null`; without it every link section is empty and reboot reasons vanish. Use
+     `ls -ldn` parsed by `tree::parse_line`, or add `readlink` to 15.11 and fail when absent.
+  2. medium: `prepare.rs:175` skips the copy when `new.location == machine.location()`; a
+     remote host whose SSH alias is `local` matches a locally built side. Pass whether the new
+     side lives on the target instead of comparing strings.
+  3. medium: `systemctl --failed` errors are swallowed; prepare succeeds with no failed units.
+     Capture its status (like `fetch::SCRIPT`'s `::scry failed`) and fail prepare.
+  4. low: `sudo_refused` ignores the exit status; check `!output.success()`.
+  5. low: hooks inherit `SCRY_*` from scry's environment where 15.6 leaves them unset; remove
+     unused ones when spawning (needs an `env_remove` on `exec::Command`, or `env -u`).
+  6. low: untested: group-then-host check-hook fact order, `timeouts.hook` precedence, a
+     hanging pending-reboot read.
+  Claude's M12 review (done; probes in the session scratchpad `probes-M12-claude/`):
+  1. medium: init-interface change: `dry-activate` and `switch` exit 100 before any unit list
+     (nixpkgs `main.rs:1863-1878`), `boot` exits 0 first. Reading: a reboot reason, `switch`
+     withheld as for inhibitors; READ compares `init-interface-version` of
+     `/run/current-system` and the new toplevel, prepare accepts exit 100 when they differ.
+     Needs a `RebootReason` variant in `apply::types` (on the integration branch, between
+     waves) and a 15.3/15.4 amendment. The orchestrator takes this reading unless the user objects.
+  2. medium: same as Gemini 1 and 3: reads silence errors and record no status. Use
+     `::scry failed <prog> <status>` frames as `fetch::SCRIPT` does, `[ -L ]`/`[ -e ]` for absence,
+     and `fetch::split_failure`.
+  3. low: offline matched by error prefix; add a test from a fake 255 through to `Offline`.
+  4. low: `hook.rs:101-110`: a failing hook with no output prints nothing after the colon;
+     fall back to `no output`.
+  5. low: hook-timeout merge order untested (paused-clock test, group and host timeouts).
+  6. low, plausible: sudo-rs refusal wording unverified (check in M18).
+  7. low, plausible: `ssh-ng://::1` needs brackets for IPv6 targets.
+  Shared helper before M15: move `impact::group` and the timeout merge (`prepare.rs:212-221`)
+  into `apply::policy` as `group_of`, `host_timeouts`, `host_hooks`, once M11 is merged.
+- Review runner: `cursor-review.sh <worktree> <milestone> "<sections>" <base>` in the session
+  scratchpad wraps cursor-agent with the review brief; if the scratchpad is gone, rebuild it from
+  the review steps below plus the model flag above.
 - Subagents cannot SSH in auto mode: M12 and M15 are tested on the fake seam only. Every
   real-machine step belongs to M18, run from the main session as one reviewable script.
 - ADR blocks: M11 0090, M12 0100, M13 0110, M14 0120, M15 0130, M16 0140, M17 0150, M18 0160.
@@ -183,7 +228,7 @@ make it on `main`, between waves, and tell the running implementers.
   each hook string `s` into `{ exe = builtins.unsafeDiscardStringContext s; installables = …; }`,
   mapping `builtins.getContext s` per spec 15.5: `outputs` entries to `<drv>^<out>` each,
   `allOutputs` to `<drv>^*`, `path` entries to nothing. Test a `"${./x.sh}"` hook and a
-  multi-output one. Hook builds get an out-link in the run's temporary directory. `<system>` comes from `nix config show system`.
+  multi-output one. Hook builds get an out-link in the run's temporary directory. `<system>` comes from `builtins.currentSystem` (ADR 0090).
   A missing output is recognised by `does not provide attribute` on stderr (as the flake listing
   does, ADR 0051). Validation errors of 15.5 each name the offender; test every one. `Group`
   defaults `concurrency` to 1 through serde; a 0 must still be rejected. Start-graph cycles

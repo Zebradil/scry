@@ -1135,9 +1135,12 @@ Steps for a `done` configuration, in order:
    `<toplevel>/bin/switch-to-configuration dry-activate` and reads: the link targets of `kernel`,
    `initrd`, `kernel-modules` and `systemd`, and the text of `kernel-params`, under
    `/run/booted-system` and under the new toplevel; `switch-inhibitors` under
-   `/run/current-system` and under the new toplevel (absent reads as `{}`); the boot ID
+   `/run/current-system` and under the new toplevel (absent reads as `{}`);
+   `init-interface-version` under `/run/current-system` and under the new toplevel; the boot ID
    (`/proc/sys/kernel/random/boot_id`); the failed units (`systemctl --failed --plain
-   --no-legend`, first column). `--timeout` bounds this step.
+   --no-legend`, first column). `--timeout` bounds this step. When the two
+   `init-interface-version` texts differ, `dry-activate` exits 100 before listing units; that
+   exit is not a failure, and the host has no unit lists.
 3. **Check hooks** of the host and its group, on this machine (15.6). Each one's stdout, trimmed,
    becomes a **fact** shown with the host, such as `3 builds running`. A failing check hook fails
    prepare for that host.
@@ -1178,6 +1181,8 @@ it.
   nixpkgs' own pre-switch check compares them. Comparing with the booted system catches a host that
   was switched but not rebooted before this change. A changed inhibitor makes
   `switch-to-configuration switch` refuse, so the action `switch` is not offered for that host.
+  A changed `init-interface-version` (`/run/current-system` against the new toplevel) is a reboot
+  reason too, and withholds `switch` the same way: `switch-to-configuration` refuses it.
 - **Reboot pending**: a host that already runs its new toplevel (switched outside scry, or with
   `switch` in an earlier run) but booted an older one. It offers only `reboot`, which skips the
   profile change and the switch (15.8).
@@ -1198,14 +1203,15 @@ nix eval --json <flake>#scryRollout.<system> --apply <transform>
 ```
 
 `<flake>` is the hive's directory for `scry colmena` (a hive without `flake.nix` has no policy) and
-`REF` for `scry flake`; `<system>` is this machine's (`nix config show system`). `<transform>` is a
-scry-provided function that replaces every hook string by `{ exe, installables }`: `exe` the string
-without its context; `installables` from its context (`builtins.getContext`): `<drv>^<output>` for
-each output an entry names, `<drv>^*` for an entry with `allOutputs`, nothing for a plain store path
-(`"${./hook.sh}"`, already in the store). A missing
-`scryRollout` or `scryRollout.<system>` (stderr says `does not provide attribute`) is the default
-policy: every host in parallel under `--jobs`, no hooks, built-in critical units, default timeouts.
-Any other evaluation failure is fatal.
+`REF` for `scry flake`; `<system>` is this machine's (`builtins.currentSystem`, read with
+`nix eval --impure --raw --expr builtins.currentSystem`). `<transform>` is a scry-provided function
+that replaces every hook string by `{ exe, installables }`: `exe` the string without its context;
+`installables` from its context (`builtins.getContext`): `<drv>^<output>` for each output an entry
+names, `<drv>^*` for an entry with `allOutputs`, and the path itself for a plain store path
+(`"${./hook.sh}"`), which needs no build but an out-link all the same. A missing `scryRollout` or
+`scryRollout.<system>` (stderr says `does not provide attribute`, naming
+`'scryRollout.<system>'`) is the default policy: every host in parallel under `--jobs`, no hooks,
+built-in critical units, default timeouts. Any other evaluation failure is fatal.
 
 Schema (every attribute optional; unknown attributes are an error):
 
@@ -1236,7 +1242,8 @@ not this one. A failed build is fatal.
 Validation, each a fatal error naming the offender: a group member or `hosts` key that names no
 configuration of the source; a configuration twice in one group or in two groups; a group and a
 configuration with the same name; an `after` name that is neither; a cycle in the start graph;
-`concurrency` below 1; a `check` hook at the run level; a timeout below 1 s. The **start graph** has
+`concurrency` below 1; a `check` hook at the run level; a timeout below 1 s; a hook that is not a
+string. The **start graph** has
 one node per configuration and an edge for each `after` entry, expanded to every member of a named
 group, and for each pair of consecutive group members (a member starts no earlier than the one
 before it, whatever the concurrency). A cycle there would deadlock the scheduler, so the error
@@ -1362,8 +1369,9 @@ Recovery is out of scope (14).
 **Output**: one log line per event, `HH:MM:SS <host> <step> <message>`, the host coloured (8.5),
 hook output indented under it; failures red, verified green. Below the log, one progress bar per
 host shows its current step and elapsed time, pinned at the bottom, with the log scrolling above
-(indicatif `MultiProgress`). When stderr is not a terminal or colour is off, there are no bars and
-no colour. The log goes to stderr. A run-level hook gets a log line when it starts and when it
+(indicatif `MultiProgress`). The log goes to stderr, coloured as 4.6 decides with stderr in place
+of stdout, so under `--color auto` a stderr that is not a terminal gets no colour. Bars need colour
+and a terminal on stderr; without either, the log runs alone. A run-level hook gets a log line when it starts and when it
 ends, red with its error when it failed. At the end, a summary lists every failed run-level hook,
 then every chosen host with `verified`, `failed: <reason>`, `blocked by <host or hook>` or
 `interrupted`.

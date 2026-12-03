@@ -92,10 +92,12 @@ impl Prepared {
     }
 
     pub fn actions(&self) -> Vec<Action> {
-        let inhibited = self
-            .reboot
-            .iter()
-            .any(|r| matches!(r, RebootReason::SwitchInhibitor(_)));
+        let inhibited = self.reboot.iter().any(|r| {
+            matches!(
+                r,
+                RebootReason::SwitchInhibitor(_) | RebootReason::InitInterface
+            )
+        });
         let order: &[Action] = if self.pending {
             &[Action::Reboot]
         } else if self.reboot.is_empty() {
@@ -142,6 +144,9 @@ pub enum RebootReason {
     KernelParams,
     /// The inhibitor key whose value changed.
     SwitchInhibitor(String),
+    /// `init-interface-version` differs: `switch-to-configuration` refuses `switch` and
+    /// `dry-activate` (exit 100), so prepare has no unit lists.
+    InitInterface,
 }
 
 /// A check hook's trimmed stdout (spec 15.3).
@@ -283,7 +288,8 @@ pub struct Preview {
 }
 
 /// Layers of one lane, run one after another; the stages of one layer run side by side,
-/// joined by `+`. A lane is a connected part of the `after` graph.
+/// joined by `+`. A lane is a connected part of the start graph: `after` edges plus group member
+/// order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lane {
     pub layers: Vec<Vec<Stage>>,
@@ -294,7 +300,7 @@ pub struct Lane {
 pub struct Stage {
     pub group: Option<String>,
     pub hosts: Vec<String>,
-    /// 1 renders as `a → b`, more as `a, b`.
+    /// A group with concurrency 1 renders as `a → b`; any other stage as `a, b` (spec 15.7).
     pub concurrency: usize,
 }
 
