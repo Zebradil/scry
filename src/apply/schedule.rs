@@ -589,12 +589,19 @@ mod tests {
         }
     }
 
-    /// A valid policy: host `hN` has rank N, group members are in rank order, and an `after`
-    /// edge only points from higher ranks to lower ones, so the start graph has no cycle.
+    /// A valid policy: hosts have a random rank, unrelated to their names; group members are in
+    /// rank order, and an `after` edge only points from higher ranks to lower ones, so the start
+    /// graph has no cycle.
     fn random_case(rng: &mut Rng) -> (Policy, Vec<String>, usize) {
         let n = 1 + rng.below(10);
+        let mut hosts: Vec<String> = (0..n).map(|h| format!("h{h}")).collect();
+        for i in (1..n).rev() {
+            hosts.swap(i, rng.below(i + 1));
+        }
+        let rank: BTreeMap<String, usize> =
+            hosts.iter().enumerate().map(|(r, h)| (h.clone(), r)).collect();
         let mut p = Policy::default();
-        for h in 0..n {
+        for h in &hosts {
             let g = rng.below(4);
             if g < 3 {
                 let concurrency = 1 + rng.below(3);
@@ -605,17 +612,18 @@ mod tests {
                         ..Default::default()
                     })
                     .members
-                    .push(format!("h{h}"));
+                    .push(h.clone());
             }
         }
         let ranks = |name: &str| -> Vec<usize> {
             match p.groups.get(name) {
-                Some(g) => g.members.iter().map(|m| m[1..].parse().unwrap()).collect(),
-                None => vec![name[1..].parse().unwrap()],
+                Some(g) => g.members.iter().map(|m| rank[m]).collect(),
+                None => vec![rank[name]],
             }
         };
-        let names: Vec<String> = (0..n)
-            .map(|h| format!("h{h}"))
+        let names: Vec<String> = hosts
+            .iter()
+            .cloned()
             .chain(p.groups.keys().cloned())
             .collect();
         let mut after: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -627,10 +635,7 @@ mod tests {
             }
         }
         p.after = after;
-        let chosen = (0..n)
-            .filter(|_| rng.below(3) > 0)
-            .map(|h| format!("h{h}"))
-            .collect();
+        let chosen = hosts.into_iter().filter(|_| rng.below(3) > 0).collect();
         (p, chosen, 1 + rng.below(3))
     }
 
@@ -671,6 +676,7 @@ mod tests {
             let mut running: Vec<String> = Vec::new();
             let mut started = BTreeSet::new();
             let mut ended = BTreeSet::new();
+            let mut not_verified = BTreeSet::new();
             let mut blocked = BTreeSet::new();
             let mut any_failed = false;
             let mut failed_groups = BTreeSet::new();
@@ -679,6 +685,7 @@ mod tests {
                 for h in s.start() {
                     for y in waits_for(&p, &h) {
                         assert!(!chosen.contains(&y) || ended.contains(&y), "{h} before {y}");
+                        assert!(!not_verified.contains(&y), "{h} after {y} failed");
                     }
                     if let Some((name, g)) = group_of(&h) {
                         assert!(
@@ -702,12 +709,13 @@ mod tests {
                     break;
                 }
                 let h = running.swap_remove(rng.below(running.len()));
-                let outcome = if rng.below(5) == 0 {
-                    failed()
-                } else {
-                    Verified
+                let outcome = match rng.below(10) {
+                    0 | 1 => failed(),
+                    2 => Outcome::Interrupted,
+                    _ => Verified,
                 };
                 if outcome != Verified {
+                    not_verified.insert(h.clone());
                     failed_groups.extend(group_of(&h).map(|(name, _)| name.clone()));
                     any_failed = true;
                 }
