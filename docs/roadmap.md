@@ -30,6 +30,20 @@ that is not done.
 | M7 | TUI: state, rendering, keys, filter, tree view, wrap, live status, OSC 52 | 8.4 | M3 | done |
 | M8 | Fixture run mode, dynamic shell completions, README | 10, 11, 13 | M6, M7 | done |
 | M9 | Acceptance checks on real machines, recorded as ADRs | 11.1 | all | done |
+| M10 | Apply contract: spec 15 and the 6.1/14 changes, GLOSSARY, ADR 0080, module map, `apply::types`, submodule skeleton, `indicatif`; seam additions (`Command::env`, `run_lines`, `ssh_options`, `reset`) | 15 | — | done |
+| M11 | Policy reader: `nix eval` of `scryRollout.<system>` with the hook transform, validation, missing output means defaults, hook builds | 15.5 | M10 | |
+| M12 | Prepare and impact: copy, root inspection, `dry-activate` reader, reboot reasons incl. switch inhibitors, failed-unit snapshot, critical units, check hooks; the hook runner shared with M15 | 15.3, 15.4, 15.6, 15.11 | M10 | |
+| M13 | Scheduler, pure: groups, concurrency, `after`, `--jobs`, unchosen hosts, failure propagation, order preview | 15.8, 15.9 | M10 | |
+| M14 | Progress output: event log `HH:MM:SS host step message`, indicatif bars, log only when not a terminal; snapshot tests | 15.10 | M10 | |
+| M15 | Executor and verification: per-host procedure, `systemd-run`, reboot wait and reconnect, verification, Ctrl-C semantics, on the M13 scheduler; stateful fake-seam scenarios | 15.8–15.11 | M12, M13 | |
+| M16 | TUI approval: checkbox and impact columns, Activation block, `o` actions, order preview line, armed `a` | 15.7 | M12, M13 | |
+| M17 | Wiring: `--apply` flag and its conflicts, run flow, exit codes, fixture apply scenarios, completions, README | 15.1, 15.2, 15.10, 11 | M11, M14–M16 | |
+| M18 | Acceptance on a real fleet, staged; recorded as an ADR with generic names | 11.1 check 11 | all, plus the fleet's policy | |
+
+Apply mode runs in waves: M11–M14 in parallel (the fleet's policy output is written alongside,
+outside this repository), then M15 and M16, then M17, then M18 with the user present. Each
+milestone numbers its ADRs from its own block: M11 0090, M12 0100, M13 0110, M14 0120, M15 0130,
+M16 0140, M17 0150, M18 0160.
 
 ## Follow-ups (not in this plan)
 
@@ -68,3 +82,14 @@ Tracked as issues in the GitHub repository `zebradil/scry` (created 2026-11-13, 
   Zebradil cache, the same setup as sito and znix.
 - 2026-11-14: check 8 with fish as login shell passed against `daddy` (ADR 0072, issue #2).
 - 2026-11-14: check 4 with builds and Ctrl-C during a build passed on `daddy` (ADR 0073, issue #1).
+- 2026-12-03: apply mode planned (M10–M18). Privilege facts checked over SSH on five NixOS
+  hosts and recorded in ADR 0080: passwordless `sudo -n`, the target user is a trusted Nix user,
+  `dry-activate` needs root. Gaps settled with the user: Ctrl-C finishes started hosts, exit codes
+  0/1/2, timeouts with policy override, an armed `a` confirm, a per-system policy with
+  `lib.getExe` hooks, `nix copy --substitute-on-destination`, `sudo -n` only, a changed switch
+  inhibitor is a reboot reason. M10 written in the main session: spec 15, `apply::types`.
+- 2026-12-03: M10 review (PR #72) fixed before merge: seam additions for env, streamed lines, ssh
+  options and reset; a run-level hook end event; hook installables per output with out-links;
+  duplicate members and start-graph cycles rejected; `kernel-params` as a reboot reason; a
+  `reboot pending` class; `a` waits for every prepare; the switch unit without `--collect`; reboot
+  waits read the boot ID; root decided by `id -u` on the target, `sudo` under `LC_ALL=C`.

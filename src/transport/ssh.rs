@@ -114,7 +114,8 @@ pub fn exit_args(nix_sshopts: &[String], remote: &Remote, sharing: &[String]) ->
     args
 }
 
-fn options(nix_sshopts: &[String], remote: &Remote, sharing: &[String]) -> Vec<String> {
+/// `-o BatchMode=yes <NIX_SSHOPTS…> <sshOptions…> <sharing…> [-p <port>]`.
+pub fn options(nix_sshopts: &[String], remote: &Remote, sharing: &[String]) -> Vec<String> {
     let mut args = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
     args.extend_from_slice(nix_sshopts);
     args.extend_from_slice(&remote.ssh_options);
@@ -123,6 +124,23 @@ fn options(nix_sshopts: &[String], remote: &Remote, sharing: &[String]) -> Vec<S
         args.extend(["-p".to_owned(), port.to_string()]);
     }
     args
+}
+
+/// Joins words into a `NIX_SSHOPTS` value that [`nix_sshopts`] (and Nix) split back into the
+/// same words: a word with anything but plain characters is single-quoted.
+pub fn join_nix_sshopts(words: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=.,:/@%+".contains(c);
+    words
+        .iter()
+        .map(|word| {
+            if !word.is_empty() && word.chars().all(plain) {
+                word.clone()
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whether `ssh -G` output names a control path: the user's own multiplexing, used as is.
@@ -262,6 +280,20 @@ mod tests {
     }
 
     /// The cases of Nix's own `shellSplitString` tests.
+    #[test]
+    fn joined_nix_sshopts_split_back() {
+        let words = strings(&[
+            "-o",
+            "ControlPath=/tmp/scry-a/0",
+            "-i",
+            "/k/my key",
+            "it's",
+            "",
+            "a\\b\"c",
+        ]);
+        assert_eq!(nix_sshopts(Some(&join_nix_sshopts(&words))).unwrap(), words);
+    }
+
     #[test]
     fn splits_like_nix() {
         let cases: &[(&str, &[&str])] = &[

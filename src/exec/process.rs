@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 
-use super::{BoxFuture, Command, Exec, ExecError, Output, Stderr};
+use super::{BoxFuture, Command, Exec, ExecError, LineSink, Output, Stderr};
 use crate::transport::machine::{Machine, Remote};
 use crate::transport::ssh::Sharing;
 use crate::transport::{script, ssh};
@@ -69,18 +69,25 @@ impl Process {
         machine: &Machine,
         remote: &Remote,
         command: Command,
+        lines: Option<&LineSink>,
     ) -> Result<Output, ExecError> {
-        let line = script::command_line(&command).map_err(|error| ExecError::Io {
+        let invalid = |error: String| ExecError::Io {
             program: command.program.clone(),
             source: io::Error::new(io::ErrorKind::InvalidInput, error),
-        })?;
+        };
+        if !command.env.is_empty() {
+            return Err(invalid(
+                "environment variables are for local commands".to_owned(),
+            ));
+        }
+        let line = script::command_line(&command).map_err(|error| invalid(error.to_string()))?;
         let connection = self.connection(remote);
         let sharing = connection
             .sharing
             .get_or_try_init(|| self.sharing(remote))
             .await?;
         let args = ssh::run_args(&self.nix_sshopts, remote, &sharing.options(), &line);
-        let spawned = self.spawn(&self.ssh, &args, &command.stdin, command.stderr);
+        let spawned = self.spawn(&self.ssh, &args, &command.stdin, command.stderr, &[], lines);
         let output = connection
             .run(
                 spawned,
@@ -100,7 +107,7 @@ impl Process {
     async fn sharing(&self, remote: &Remote) -> Result<Sharing, ExecError> {
         let args = ssh::config_args(&self.nix_sshopts, remote);
         let output = self
-            .spawn(&self.ssh, &args, &[], Stderr::Capture)
+            .spawn(&self.ssh, &args, &[], Stderr::Capture, &[], None)
             .await
             .map_err(|error| spawn_error(&self.ssh, error))?;
         if !output.success() {
@@ -133,6 +140,8 @@ impl Process {
         args: &[String],
         stdin: &[u8],
         stderr: Stderr,
+        env: &[(String, String)],
+        lines: Option<&LineSink>,
     ) -> io::Result<Output> {
         if self.debug {
             eprintln!("scry: debug: run {program} {args:?}");
@@ -140,6 +149,7 @@ impl Process {
         let mut command = tokio::process::Command::new(program);
         command
             .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(if stdin.is_empty() {
                 Stdio::null()
             } else {
@@ -171,14 +181,20 @@ impl Process {
             Ok(())
         };
         let read_out = async move {
-            let mut out = Vec::new();
-            out_pipe.read_to_end(&mut out).await.map(|_| out)
+            let (mut out, mut sent) = (Vec::new(), 0);
+            while out_pipe.read_buf(&mut out).await? != 0 {
+                send_lines(lines, &out, &mut sent, false);
+            }
+            send_lines(lines, &out, &mut sent, true);
+            io::Result::Ok(out)
         };
-        let mut err = Vec::new();
+        let (mut err, mut err_sent) = (Vec::new(), 0);
         let read_err = async {
             if let Some(mut pipe) = err_pipe {
                 // `read_buf` keeps what it has read when the grace period cuts it short.
-                while pipe.read_buf(&mut err).await? != 0 {}
+                while pipe.read_buf(&mut err).await? != 0 {
+                    send_lines(lines, &err, &mut err_sent, false);
+                }
             }
             io::Result::Ok(())
         };
@@ -195,6 +211,7 @@ impl Process {
                 read = &mut read_err => ((&mut main).await, read),
             }
         };
+        send_lines(lines, &err, &mut err_sent, true);
         let status = status?;
         // Reaped: the group id may belong to someone else from now on.
         group.0 = None;
@@ -216,27 +233,88 @@ impl Process {
     }
 }
 
+impl Process {
+    async fn run_on(
+        &self,
+        machine: &Machine,
+        command: Command,
+        lines: Option<&LineSink>,
+    ) -> Result<Output, ExecError> {
+        match machine {
+            Machine::Local => {
+                let output = self
+                    .spawn(
+                        &command.program,
+                        &command.args,
+                        &command.stdin,
+                        command.stderr,
+                        &command.env,
+                        lines,
+                    )
+                    .await
+                    .map_err(|error| spawn_error(&command.program, error))?;
+                classify(machine, output)
+            }
+            Machine::Remote(remote) => self.remote(machine, remote, command, lines).await,
+        }
+    }
+
+    /// Stops the master behind `connection` if it is the tool's own, and removes its socket,
+    /// which a master that died without cleaning up leaves behind.
+    async fn stop_master(&self, remote: &Remote, connection: &ssh::Connection) {
+        if let Some(sharing @ Sharing::Own(socket)) = connection.sharing.get()
+            && sharing.master_up()
+        {
+            let args = ssh::exit_args(&self.nix_sshopts, remote, &sharing.options());
+            let _ = self
+                .spawn(&self.ssh, &args, &[], Stderr::Capture, &[], None)
+                .await;
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+}
+
 impl Exec for Process {
     fn run<'a>(
         &'a self,
         machine: &'a Machine,
         command: Command,
     ) -> BoxFuture<'a, Result<Output, ExecError>> {
+        Box::pin(self.run_on(machine, command, None))
+    }
+
+    fn run_lines<'a>(
+        &'a self,
+        machine: &'a Machine,
+        command: Command,
+        lines: LineSink,
+    ) -> BoxFuture<'a, Result<Output, ExecError>> {
+        Box::pin(async move { self.run_on(machine, command, Some(&lines)).await })
+    }
+
+    fn ssh_options<'a>(
+        &'a self,
+        remote: &'a Remote,
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
         Box::pin(async move {
-            match machine {
-                Machine::Local => {
-                    let output = self
-                        .spawn(
-                            &command.program,
-                            &command.args,
-                            &command.stdin,
-                            command.stderr,
-                        )
-                        .await
-                        .map_err(|error| spawn_error(&command.program, error))?;
-                    classify(machine, output)
-                }
-                Machine::Remote(remote) => self.remote(machine, remote, command).await,
+            let connection = self.connection(remote);
+            let sharing = connection
+                .sharing
+                .get_or_try_init(|| self.sharing(remote))
+                .await?;
+            Ok(ssh::options(&self.nix_sshopts, remote, &sharing.options()))
+        })
+    }
+
+    fn reset<'a>(&'a self, remote: &'a Remote) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self
+                .connections
+                .lock()
+                .expect("never poisoned")
+                .remove(remote);
+            if let Some(connection) = connection {
+                self.stop_master(remote, &connection).await;
             }
         })
     }
@@ -251,18 +329,28 @@ impl Exec for Process {
                 .map(|(remote, connection)| (remote.clone(), connection.clone()))
                 .collect();
             for (remote, connection) in connections {
-                if let Some(sharing @ Sharing::Own(_)) = connection.sharing.get()
-                    && sharing.master_up()
-                {
-                    let args = ssh::exit_args(&self.nix_sshopts, &remote, &sharing.options());
-                    let _ = self.spawn(&self.ssh, &args, &[], Stderr::Capture).await;
-                }
+                self.stop_master(&remote, &connection).await;
             }
             if let Some(dir) = self.socket_dir.get() {
                 let _ = std::fs::remove_dir_all(dir.path());
             }
         })
     }
+}
+
+/// Sends the complete lines `buf` gained since `sent`, and at the `end` the rest too.
+fn send_lines(lines: Option<&LineSink>, buf: &[u8], sent: &mut usize, end: bool) {
+    let Some(lines) = lines else { return };
+    let new = &buf[*sent..];
+    let upto = if end {
+        new.len()
+    } else {
+        new.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+    };
+    for line in String::from_utf8_lossy(&new[..upto]).lines() {
+        let _ = lines.send(line.to_owned());
+    }
+    *sent += upto;
 }
 
 /// Kills the process group led by the child unless disarmed.
@@ -634,6 +722,64 @@ exec sh -c "$line"
             .collect();
         assert_eq!(exits.len(), 2, "{calls:#?}");
         assert!(!socket_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn local_env_and_streamed_lines() {
+        let process = local();
+        let mut command = sh("echo \"$SCRY_TEST\"; echo err >&2; printf tail");
+        command.env = vec![("SCRY_TEST".to_owned(), "a b".to_owned())];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let output = process
+            .run_lines(&Machine::Local, command, tx)
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"a b\ntail");
+        let mut lines = Vec::new();
+        while let Some(line) = rx.recv().await {
+            lines.push(line);
+        }
+        lines.sort();
+        assert_eq!(lines, ["a b", "err", "tail"]);
+    }
+
+    #[tokio::test]
+    async fn reset_stops_the_master_and_the_next_command_connects_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = Process::new(&fake_ssh(dir.path()), vec![], false);
+        let Machine::Remote(web_a) = remote(None) else {
+            unreachable!()
+        };
+        let options = process.ssh_options(&web_a).await.unwrap();
+        let socket_dir = process.socket_dir.get().unwrap().path().to_owned();
+        let first = format!("ControlPath={}/0", socket_dir.display());
+        assert_eq!(options[..2], ["-o", "BatchMode=yes"]);
+        assert!(options.contains(&first), "{options:?}");
+
+        let mut env_command = Command::new("true", [] as [&str; 0]);
+        env_command.env = vec![("A".to_owned(), "1".to_owned())];
+        assert!(process.run(&remote(None), env_command).await.is_err());
+
+        process
+            .run(&remote(None), Command::new("true", [] as [&str; 0]))
+            .await
+            .unwrap();
+        process.reset(&web_a).await;
+        process
+            .run(&remote(None), Command::new("true", [] as [&str; 0]))
+            .await
+            .unwrap();
+        process.shutdown().await;
+        let calls = log(dir.path());
+        let exit_first = calls
+            .iter()
+            .position(|c| c.contains(&format!("{first} ")) && c.ends_with("-O exit root@web-a"))
+            .expect("reset sends -O exit");
+        let second = format!("ControlPath={}/1 ", socket_dir.display());
+        assert!(
+            calls[exit_first..].iter().any(|c| c.contains(&second)),
+            "{calls:#?}"
+        );
     }
 
     #[tokio::test]

@@ -6,7 +6,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::transport::machine::Machine;
+use crate::transport::machine::{Machine, Remote};
+use crate::transport::ssh;
 
 /// Canned output for tests and the fixture run mode. M4.
 #[cfg(not(target_arch = "wasm32"))]
@@ -16,6 +17,10 @@ pub mod fake;
 pub mod process;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Receives a command's output lines as they arrive (spec 15.6), stdout and stderr mixed in
+/// arrival order, without their newline.
+pub type LineSink = tokio::sync::mpsc::UnboundedSender<String>;
 
 /// The command seam (spec 11). Every external command scry runs (`nix`, `colmena`, `git`,
 /// `sh`, and `ssh` inside the real implementation) goes through it; nothing else spawns a
@@ -41,6 +46,45 @@ pub trait Exec: Send + Sync {
         command: Command,
     ) -> BoxFuture<'a, Result<Output, ExecError>>;
 
+    /// Like [`Exec::run`], and sends each output line to `lines` as well, for hooks whose output
+    /// streams into the apply log (spec 15.6). [`Output`] still holds everything. The default
+    /// sends the lines once the command has exited.
+    fn run_lines<'a>(
+        &'a self,
+        machine: &'a Machine,
+        command: Command,
+        lines: LineSink,
+    ) -> BoxFuture<'a, Result<Output, ExecError>> {
+        Box::pin(async move {
+            let output = self.run(machine, command).await?;
+            for text in [&output.stdout, &output.stderr] {
+                for line in String::from_utf8_lossy(text).lines() {
+                    let _ = lines.send(line.to_owned());
+                }
+            }
+            Ok(output)
+        })
+    }
+
+    /// The options `ssh` takes on this connection: `BatchMode=yes`, `NIX_SSHOPTS`, the remote's
+    /// `sshOptions` and port, and the sharing options, so a child that runs its own `ssh`
+    /// (`nix copy` through `NIX_SSHOPTS`, spec 15.3) rides the same master and never prompts.
+    /// The default has no sharing.
+    fn ssh_options<'a>(
+        &'a self,
+        remote: &'a Remote,
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+        Box::pin(async move { Ok(ssh::options(&[], remote, &[])) })
+    }
+
+    /// Forgets `remote`'s connection and stops the master the implementation started for it,
+    /// so the next command connects afresh. After a reboot the old master is dead or hung
+    /// (spec 15.8). The default does nothing.
+    fn reset<'a>(&'a self, remote: &'a Remote) -> BoxFuture<'a, ()> {
+        let _ = remote;
+        Box::pin(async {})
+    }
+
     /// Releases what the implementation opened during the run: `ssh -O exit` to each master it
     /// started, the socket directory (spec 6.1). Called once at the end, also after Ctrl-C.
     fn shutdown(&self) -> BoxFuture<'_, ()>;
@@ -55,6 +99,9 @@ pub struct Command {
     /// `args` (spec 6.1, argv limits).
     pub stdin: Vec<u8>,
     pub stderr: Stderr,
+    /// Added to the child's environment. Local commands only: a remote command with any is
+    /// refused, since `ssh` would not pass it on (hooks and `nix copy`, spec 15).
+    pub env: Vec<(String, String)>,
 }
 
 impl Command {
@@ -69,6 +116,7 @@ impl Command {
             args: args.into_iter().map(Into::into).collect(),
             stdin: Vec::new(),
             stderr: Stderr::Capture,
+            env: Vec::new(),
         }
     }
 }

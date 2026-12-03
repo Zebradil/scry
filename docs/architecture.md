@@ -22,7 +22,7 @@ submodules in its own module file, and never edits `lib.rs`.
 | `boot` | Boot section | M2 | pure |
 | `render::{text, json}` | text and JSON output, colour choice | M3 | writes |
 | `shared` | shared changes, `(also in N)` | M3 | pure |
-| `exec` | the seam: `Exec`, `Command`, `Output`, `ExecError` (M0); `process` real, `fake` (M4) | M0/M4 | seam |
+| `exec` | the seam: `Exec`, `Command`, `Output`, `ExecError` (M0); `process` real, `fake` (M4); env, line streaming, ssh options, reset (M10) | M0/M4/M10 | seam |
 | `transport::machine` | `Machine` (local or remote), `Remote`, `Target` | M0 | — |
 | `transport::{ssh, script}` | ssh argv, connection sharing, remote script quoting and `PATH` | M4 | pure |
 | `fetch::{probe, listing, content, references}` | round trips per side's machine (6.2) | M5 | seam |
@@ -33,6 +33,14 @@ submodules in its own module file, and never edits `lib.rs`.
 | `tui` | ratatui viewer, live status (8.4) | M7 | terminal |
 | `fixture` | synthetic fleet on the fake seam (11) | M8 | — |
 | `completions` | dynamic completion (10) | M8 | seam |
+| `apply` | declares every apply submodule (15) | M10 | — |
+| `apply::types` | `Impact`, `Action`, `Policy`, `Preview`, `Event`: the contract between M11–M17 | M10 | — |
+| `apply::policy` | `nix eval` of `scryRollout.<system>`, validation, hook builds (15.5) | M11 | seam |
+| `apply::{dry_activate, impact}` | `dry-activate` reader, impact classes, critical units (15.3, 15.4) | M12 | pure |
+| `apply::{prepare, hook}` | copy, root inspection, check hooks; the hook runner (15.3, 15.6) | M12 | seam |
+| `apply::schedule` | groups, concurrency, `after`, failure propagation, order preview (15.8, 15.9) | M13 | pure |
+| `apply::progress` | coloured log and indicatif bars from `Event`s (15.10) | M14 | writes |
+| `apply::{execute, verify}` | per-host procedure, reconnect after reboot, verification (15.8, 15.9) | M15 | seam |
 
 `src/main.rs` only calls `scry::run::main()`, so tests drive the library.
 
@@ -53,6 +61,22 @@ cli::Cli
        └─ exit::Outcome → exit code
 ```
 
+With `--apply` (spec 15) the run continues after the review:
+
+```text
+run::main ─ apply::policy                         beside the inventory; hooks built before prepare
+  ├─ per configuration whose review is done, ≤ --jobs:
+  │    apply::prepare (nix copy, sudo dry-activate + boot facts, check hooks via apply::hook)
+  │    apply::{dry_activate, impact} → apply::types::Impact ─► tui (approval state, beside the report)
+  ├─ tui returns the chosen hosts and actions
+  ├─ apply::schedule (pure) drives apply::execute → apply::verify, per host
+  │    → apply::types::Event ─► apply::progress (log + bars on stderr)
+  └─ outcomes → exit code (15.10)
+```
+
+The approval state is a second input of the TUI, not part of the report (ADR 0080), so ADR
+0003 still holds for review output.
+
 Sides are compared where they are; nothing is copied (4.3). Where both sides are on one
 machine, their commands share round trips (6.1).
 
@@ -67,6 +91,12 @@ machine, their commands share round trips (6.1).
 - On a remote machine the argv is single-quoted word by word into one `ssh` command line. Scripts
   are `sh -c <script>` built with `transport::script`; data goes on stdin.
 - Dropping the future kills the child. `shutdown()` runs once at the end, also after Ctrl-C.
+- For apply mode (M10): `Command::env` adds environment variables to a local command (refused
+  remotely); `run_lines` streams output lines to a channel as they arrive, for hooks;
+  `ssh_options(&Remote)` gives the connection's ssh options, sharing included, for a child that
+  runs its own `ssh` (`nix copy` through `NIX_SSHOPTS`, joined with `transport::ssh::join_nix_sshopts`);
+  `reset(&Remote)` stops the tool's master and forgets the connection, after a reboot. The fake
+  takes the trait's defaults: lines after exit, options without sharing, no-op reset.
 - The run holds an `Arc<dyn Exec>`: real in production, fake in tests and the fixture mode
   (`SCRY_FIXTURE`, `run::exec_from_env`, ADR 0060). Completion uses the same choice.
 
@@ -139,4 +169,5 @@ nix build && nix flake check
 `build.rs` stamps the revision for `--version`: `SCRY_GIT_REV` from the flake (no `.git` in the
 sandbox), else `git`. The flake's package installs shell completions by running the built
 binary, so a cross build skips them. A flake only sees git-tracked files: `git add` new files
-before `nix build`. Add a dependency in the milestone that first uses it.
+before `nix build`. Add a dependency in the milestone that first uses it; the exception is
+`indicatif`, added by M10 so that parallel apply milestones do not conflict in `Cargo.toml`.

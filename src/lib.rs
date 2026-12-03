@@ -89,3 +89,9 @@ pub mod completions;
 /// Fixture run mode: a synthetic fleet served by the fake seam (spec 11). M8.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;
+
+// M10: apply mode contract.
+
+/// Apply mode: prepare, approval state, scheduling, execution and verification (spec 15). The
+/// module and its submodule list M10; each submodule its own milestone, M11–M17.
+pub mod apply;

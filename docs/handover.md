@@ -7,6 +7,26 @@ spec is [`spec.md`](spec.md).
 
 ## Where things stand
 
+### Apply mode (M10–M18), started 2026-12-03
+
+- M10 is done in the main session with the user: spec 15 (and 2, 3, 4, 6.1, 8.4, 11, 12, 14),
+  GLOSSARY terms, ADR 0080, the `apply` module map in `architecture.md`, `src/apply/types.rs`, an
+  empty file per apply submodule (declared in `src/apply.rs`, so milestones never edit it),
+  `indicatif` in `Cargo.toml`, and the seam additions apply needs (`Command::env`,
+  `Exec::run_lines`, `Exec::ssh_options`, `Exec::reset`, `transport::ssh::join_nix_sshopts`), so
+  no apply milestone edits `exec` or `transport`.
+- Next: wave 1, M11–M14 in parallel, plus the fleet's `scryRollout` output in the fleet
+  repository (its own worktree there; not tracked in this roadmap). Then wave 2 (M15, M16), wave
+  3 (M17), and M18 with the user at the keyboard.
+- Before wave 1, ask the user the kickoff questions once and save the answers: where work lands
+  (M0–M9 were squash-merged without approval; same again?), when to call them in, model and
+  effort, and that committed records use generic host names (the repository is public).
+- Subagents cannot SSH in auto mode: M12 and M15 are tested on the fake seam only. Every
+  real-machine step belongs to M18, run from the main session as one reviewable script.
+- ADR blocks: M11 0090, M12 0100, M13 0110, M14 0120, M15 0130, M16 0140, M17 0150, M18 0160.
+
+### Review (M0–M9)
+
 - Done and merged into `main`: M0–M9. The implementation plan is complete. Every milestone passed a review
   subagent, and the review findings were fixed before the merge. Commits are signed through
   1Password and need the user's in-person approval; when the user is away a commit fails with
@@ -153,6 +173,57 @@ Implemented (see above). What M6 calls, from the author's report:
 - Unverified by its author: terminal restore after a real panic, OSC 52 outside tmux, colours by
   eye; the panic hook stays installed after `run` returns (harmless).
 
+### Apply milestones (spec 15)
+
+Give each implementer spec 15 in full (it is short), the GLOSSARY's apply terms, ADR 0080 and
+`src/apply/types.rs`. A change to `apply::types` is a change to every milestone that uses it:
+make it on `main`, between waves, and tell the running implementers.
+
+- **M11 policy**: the transform is an `--apply` function in Nix that walks the policy and turns
+  each hook string `s` into `{ exe = builtins.unsafeDiscardStringContext s; installables = …; }`,
+  mapping `builtins.getContext s` per spec 15.5: `outputs` entries to `<drv>^<out>` each,
+  `allOutputs` to `<drv>^*`, `path` entries to nothing. Test a `"${./x.sh}"` hook and a
+  multi-output one. Hook builds get an out-link in the run's temporary directory. `<system>` comes from `nix config show system`.
+  A missing output is recognised by `does not provide attribute` on stderr (as the flake listing
+  does, ADR 0051). Validation errors of 15.5 each name the offender; test every one. `Group`
+  defaults `concurrency` to 1 through serde; a 0 must still be rejected. Start-graph cycles
+  include group member order (spec 15.5): test `after.<member> = [ "<its group>" ]` and a
+  member after a later member.
+- **M12 prepare and impact**: `dry-activate` prints on stderr. Real output starts with `Not
+  checking switch inhibitors (action = dry-activate)` and `would activate the configuration...`
+  and contains activation scripts' own lines (sops-nix): unknown lines are skipped. Line shapes:
+  nixpkgs `pkgs/by-name/sw/switch-to-configuration-ng/src/main.rs`, `would <verb> the following
+  units: a, b`; user-unit lines end in `user units:` and are skipped. `switch-to-configuration`
+  refuses any action unless `geteuid() == 0`: the inspection script runs under `sudo -n sh -c`
+  when the target user is not root; sudo's `a password is required` becomes `passwordless sudo
+  required on <target>`. Switch inhibitors: compare keys present in both JSON files, as nixpkgs'
+  `switchable-system.nix` does. `nix copy` runs locally with `Command::env` setting
+  `NIX_SSHOPTS` to `join_nix_sshopts(exec.ssh_options(remote))`. Root steps go through the
+  `id -u` wrapper of spec 15.11 (also for this machine). `no-changes` hosts get the
+  pending-reboot read (spec 15.3 case 4). Hooks run with `Exec::run_lines`; their name is the
+  executable's file name.
+- **M13 scheduler**: pure, no tokio; a state machine the executor feeds with "host ended with
+  outcome" and asks for "hosts to start now". The order preview is `apply::types::Preview`:
+  lanes are connected parts of the start graph, layers its topological levels.
+  Unchosen, unchanged, offline or unselected hosts never hold back an `after` edge.
+- **M14 progress**: consumes `Event`s only. Snapshot the log without bars; bars only when stderr
+  is a terminal and colour is on. indicatif's `MultiProgress::println` prints above the bars.
+- **M15 executor**: `systemd-run` flags exactly as spec 15.8 lists (from `nixos-rebuild-ng`, minus
+  `--collect`). After `systemctl reboot` (exit 255 is expected) the master is dead or hung: call
+  `Exec::reset` before waiting for the host to come up and after each failed poll. A failed
+  run-level `pre` hook blocks every host but still runs the run-level `post` hooks, with
+  `Event::RunHookEnded` for each. The fake seam answers by stateless rules;
+  reboot scenarios capture an `Arc<Mutex<…>>` in a rule for the boot ID and
+  `/run/booted-system`.
+- **M16 TUI**: the approval state comes beside the report, not inside it (ADR 0080). Space in
+  the list toggles the checkbox only in apply mode; without `--apply` it keeps 8.4's meaning. `a`
+  reads `still preparing` until every configuration's prepare has ended. The summary line renders
+  `Preview` layers with ` → `, stages within a layer with ` + `.
+- **M17 wiring**: README line "scry changes nothing on any machine" gains "without `--apply`".
+  `--apply` conflicts are usage errors (exit 2); the terminal check covers stdin
+  and stdout. Fixture fleet scenarios: a host that reboots, a group rolled one at a time, a
+  failing hook, an offline host.
+
 ### M8 and M9
 
 - M8: fixture run mode on the fake seam, dynamic completions, README; the flake has a marked spot
@@ -186,5 +257,6 @@ rounds, then schedule a one-shot wake-up (`CronCreate`) a few minutes after `res
 
 Paste into a new Claude Code session in the main checkout:
 
-> Continue implementing scry. Read `docs/handover.md` and follow it: orchestrate subagents per
-> milestone, starting with the in-flight branches listed there. Call me in only for real blockers.
+> Continue implementing scry apply mode. Read `docs/handover.md` and follow it: ask the kickoff
+> questions, then orchestrate subagents per milestone, starting with wave 1 (M11–M14) and any
+> in-flight branches listed there. Call me in only for real blockers.
