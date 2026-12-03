@@ -1198,14 +1198,15 @@ nix eval --json <flake>#scryRollout.<system> --apply <transform>
 ```
 
 `<flake>` is the hive's directory for `scry colmena` (a hive without `flake.nix` has no policy) and
-`REF` for `scry flake`; `<system>` is this machine's (`nix config show system`). `<transform>` is a
-scry-provided function that replaces every hook string by `{ exe, installables }`: `exe` the string
-without its context; `installables` from its context (`builtins.getContext`): `<drv>^<output>` for
-each output an entry names, `<drv>^*` for an entry with `allOutputs`, nothing for a plain store path
-(`"${./hook.sh}"`, already in the store). A missing
-`scryRollout` or `scryRollout.<system>` (stderr says `does not provide attribute`) is the default
-policy: every host in parallel under `--jobs`, no hooks, built-in critical units, default timeouts.
-Any other evaluation failure is fatal.
+`REF` for `scry flake`; `<system>` is this machine's (`builtins.currentSystem`, read with
+`nix eval --impure --raw --expr builtins.currentSystem`). `<transform>` is a scry-provided function
+that replaces every hook string by `{ exe, installables }`: `exe` the string without its context;
+`installables` from its context (`builtins.getContext`): `<drv>^<output>` for each output an entry
+names, `<drv>^*` for an entry with `allOutputs`, and the path itself for a plain store path
+(`"${./hook.sh}"`), which needs no build but an out-link all the same. A missing `scryRollout` or
+`scryRollout.<system>` (stderr says `does not provide attribute`, naming
+`'scryRollout.<system>'`) is the default policy: every host in parallel under `--jobs`, no hooks,
+built-in critical units, default timeouts. Any other evaluation failure is fatal.
 
 Schema (every attribute optional; unknown attributes are an error):
 
@@ -1236,7 +1237,8 @@ not this one. A failed build is fatal.
 Validation, each a fatal error naming the offender: a group member or `hosts` key that names no
 configuration of the source; a configuration twice in one group or in two groups; a group and a
 configuration with the same name; an `after` name that is neither; a cycle in the start graph;
-`concurrency` below 1; a `check` hook at the run level; a timeout below 1 s. The **start graph** has
+`concurrency` below 1; a `check` hook at the run level; a timeout below 1 s; a hook that is not a
+string. The **start graph** has
 one node per configuration and an edge for each `after` entry, expanded to every member of a named
 group, and for each pair of consecutive group members (a member starts no earlier than the one
 before it, whatever the concurrency). A cycle there would deadlock the scheduler, so the error
