@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use super::types::{Hook, Policy, Timeouts};
 use crate::exec::{Command, Exec};
@@ -13,26 +13,29 @@ use crate::source::success;
 use crate::transport::machine::Machine;
 
 /// The `--apply` function: every hook string `s` becomes `{ exe, installables }`, the
-/// installables from `builtins.getContext s` (spec 15.5). A value of the wrong type passes
-/// through untouched, so deserializing reports it in scry's words rather than as a Nix type
-/// error.
+/// installables from `builtins.getContext s` (spec 15.5). A hook that is not a string fails the
+/// evaluation with its place named; any other value of the wrong type passes through, for the
+/// shape check to name.
 const TRANSFORM: &str = r#"p:
 let
-  inherit (builtins) attrValues concatLists getContext isAttrs isList isString mapAttrs;
-  hook = s: if isString s then {
+  inherit (builtins) attrValues concatLists getContext isAttrs isList isString mapAttrs typeOf;
+  hook = at: s: if isString s then {
     exe = builtins.unsafeDiscardStringContext s;
-    installables = concatLists (attrValues (mapAttrs (drv: c:
-      (if c.allOutputs or false then [ "${drv}^*" ] else [ ])
-      ++ map (o: "${drv}^${o}") (c.outputs or [ ])) (getContext s)));
-  } else s;
-  hooks = h: if isAttrs h then mapAttrs (_: l: if isList l then map hook l else l) h else h;
-  withHooks = x: if isAttrs x && x ? hooks then x // { hooks = hooks x.hooks; } else x;
-  each = g: if isAttrs g then mapAttrs (_: withHooks) g else g;
+    installables = concatLists (attrValues (mapAttrs (path: c:
+      (if c.path or false then [ path ] else [ ])
+      ++ (if c.allOutputs or false then [ "${path}^*" ] else [ ])
+      ++ map (o: "${path}^${o}") (c.outputs or [ ])) (getContext s)));
+  } else throw "policy ${at}: a hook must be a string, got ${typeOf s}";
+  hooks = at: h: if isAttrs h
+    then mapAttrs (phase: l: if isList l then map (hook "${at}hooks.${phase}") l else l) h
+    else h;
+  withHooks = at: x: if isAttrs x && x ? hooks then x // { hooks = hooks at x.hooks; } else x;
+  each = at: g: if isAttrs g then mapAttrs (name: withHooks "${at}.${name}.") g else g;
 in
 if isAttrs p then
-  withHooks p
-  // (if p ? groups then { groups = each p.groups; } else { })
-  // (if p ? hosts then { hosts = each p.hosts; } else { })
+  withHooks "" p
+  // (if p ? groups then { groups = each "groups" p.groups; } else { })
+  // (if p ? hosts then { hosts = each "hosts" p.hosts; } else { })
 else p"#;
 
 /// Reads and validates `scryRollout.<system>` of `flake`, `<system>` being this machine's.
@@ -40,7 +43,8 @@ else p"#;
 /// has the default policy.
 pub async fn read(exec: &dyn Exec, flake: &str, names: &[String]) -> Result<Policy> {
     let system = system(exec).await?;
-    let installable = format!("{flake}#scryRollout.{system}");
+    let attribute = format!("scryRollout.{system}");
+    let installable = format!("{flake}#{attribute}");
     let eval = Command::new(
         "nix",
         [
@@ -55,29 +59,51 @@ pub async fn read(exec: &dyn Exec, flake: &str, names: &[String]) -> Result<Poli
         ],
     );
     let output = exec.run(&Machine::Local, eval).await?;
+    // Nix lists the prefixed attribute paths it tried, the requested one last.
+    let missing = format!("'{attribute}'");
     if !output.success()
-        && String::from_utf8_lossy(&output.stderr).contains("does not provide attribute")
+        && String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+            line.contains("does not provide attribute") && line.trim_end().ends_with(&missing)
+        })
     {
         return Ok(Policy::default());
     }
     let stdout =
         success("nix", output).with_context(|| format!("evaluating the policy {installable}"))?;
-    let policy: Policy = serde_json::from_slice(&stdout)
-        .with_context(|| format!("reading the policy {installable}"))?;
+    let policy = parse(&stdout).with_context(|| format!("reading the policy {installable}"))?;
     validate(&policy, names)?;
     Ok(policy)
 }
 
-/// This machine's Nix system, such as `x86_64-linux`.
+/// The shape check, naming the offender's attribute path.
+fn parse(json: &[u8]) -> Result<Policy> {
+    let mut json = serde_json::Deserializer::from_slice(json);
+    serde_path_to_error::deserialize(&mut json).map_err(|error| {
+        let message = error.inner().to_string();
+        // The position is in Nix's one-line output, which nobody sees.
+        let message = message
+            .rsplit_once(" at line ")
+            .map_or(message.as_str(), |(message, _)| message);
+        match error.path().to_string().as_str() {
+            "." => anyhow!("policy: {message}"),
+            path => anyhow!("policy {path}: {message}"),
+        }
+    })
+}
+
+/// This machine's Nix system, such as `x86_64-linux`. `builtins.currentSystem` needs
+/// `--impure`, which holds for this call only.
 async fn system(exec: &dyn Exec) -> Result<String> {
     let command = Command::new(
         "nix",
         [
             "--extra-experimental-features",
             "nix-command",
-            "config",
-            "show",
-            "system",
+            "eval",
+            "--impure",
+            "--raw",
+            "--expr",
+            "builtins.currentSystem",
         ],
     );
     let output = exec.run(&Machine::Local, command).await?;
@@ -86,7 +112,12 @@ async fn system(exec: &dyn Exec) -> Result<String> {
 }
 
 /// Builds every hook's installables in one `nix build`, linked from `<temp_dir>/hooks`, `hooks-1`
-/// and so on, so a garbage collection during approval cannot remove them. A failure is fatal.
+/// and so on, so a garbage collection during approval cannot remove them. A failure is fatal,
+/// with the end of Nix's output. The output is captured, so the caller announces the wait
+/// (spec 4.4).
+///
+/// The `.drv` files [`read`] evaluated have no root until this links their outputs: call it
+/// right after [`read`], with nothing in between that waits long enough for a collection.
 pub async fn build(exec: &dyn Exec, policy: &Policy, temp_dir: &Path) -> Result<()> {
     let installables: BTreeSet<&str> = hooks(policy)
         .flat_map(|hook| hook.installables.iter().map(String::as_str))
@@ -105,7 +136,15 @@ pub async fn build(exec: &dyn Exec, policy: &Policy, temp_dir: &Path) -> Result<
     ];
     let command = Command::new("nix", args.into_iter().chain(installables));
     let output = exec.run(&Machine::Local, command).await?;
-    success("nix", output).context("building the policy's hooks")?;
+    if !output.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+        let exit = output
+            .code
+            .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit {c}"));
+        bail!("building the policy's hooks failed ({exit}):\n{tail}");
+    }
     Ok(())
 }
 
@@ -248,8 +287,8 @@ mod tests {
         NAMES.map(String::from).to_vec()
     }
 
-    /// `nix config show system` says `x86_64-linux`, and the policy's evaluation of `/fleet`
-    /// answers `eval`.
+    /// This machine's system is `x86_64-linux`, and the policy's evaluation of `/fleet` answers
+    /// `eval`.
     fn fake(eval: Output) -> Fake {
         Fake::new()
             .on(
@@ -258,11 +297,13 @@ mod tests {
                 &[
                     "--extra-experimental-features",
                     "nix-command",
-                    "config",
-                    "show",
-                    "system",
+                    "eval",
+                    "--impure",
+                    "--raw",
+                    "--expr",
+                    "builtins.currentSystem",
                 ],
-                ok("x86_64-linux\n"),
+                ok("x86_64-linux"),
             )
             .rule(move |m, c| {
                 let installable = c.args.get(5).map(String::as_str);
@@ -287,6 +328,10 @@ mod tests {
             read_with(exit(1, missing)).await.unwrap(),
             Policy::default()
         );
+        // Only the requested attribute counts.
+        let thrown = "error:\n  … while calling the 'throw' builtin\n  error: does not provide attribute 'lock'\n";
+        let error = read_with(exit(1, thrown)).await.unwrap_err();
+        assert!(format!("{error:#}").ends_with("error: does not provide attribute 'lock'"));
     }
 
     #[tokio::test]
@@ -305,13 +350,26 @@ mod tests {
         let error = read_with(ok(r#"{ "hooks": { "pre": [ { "exe": "/x" } ] } }"#))
             .await
             .unwrap_err();
-        assert!(format!("{error:#}").contains("missing field `installables`"));
-        let error = read_with(ok(r#"{ "group": {} }"#)).await.unwrap_err();
-        assert!(format!("{error:#}").contains("unknown field `group`"));
-        let error = read_with(ok(r#"{ "groups": { "g": { "concurrency": -1 } } }"#))
-            .await
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("invalid value: integer `-1`"));
+        assert_eq!(
+            error.root_cause().to_string(),
+            "policy hooks.pre[0]: missing field `installables`"
+        );
+        let shapes = [
+            (r#"{ "group": {} }"#, "policy group: unknown field `group`"),
+            (
+                r#"{ "groups": { "g": { "concurrency": -1 } } }"#,
+                "policy groups.g.concurrency: invalid value: integer `-1`, expected usize",
+            ),
+            (
+                r#"{ "hosts": { "web-a": { "timeouts": { "hook": 1.5 } } } }"#,
+                "policy hosts.web-a.timeouts.hook: invalid type: floating point `1.5`, expected u64",
+            ),
+        ];
+        for (json, message) in shapes {
+            let error = read_with(ok(json)).await.unwrap_err();
+            let cause = error.root_cause().to_string();
+            assert!(cause.starts_with(message), "{cause}");
+        }
     }
 
     #[tokio::test]
@@ -469,86 +527,135 @@ mod tests {
             .unwrap();
 
         policy.hooks.pre = vec![hook(&["/nix/store/a.drv^out"])];
-        let failing = Fake::new().rule(|_, c| {
-            (c.args[2] == "build").then(|| {
-                exit(
-                    1,
-                    "error: builder for '/nix/store/a.drv' failed with exit code 1\n",
-                )
-            })
-        });
+        // Nix 2.35's wording: the reason and the log follow the `error:` line.
+        let stderr = "this derivation will be built:\n  /nix/store/a.drv\n\
+            building '/nix/store/a.drv'...\n\
+            error: Cannot build '/nix/store/a.drv'.\n       Reason: builder failed with exit code 1.\n\
+            \x20      Output paths:\n         /nix/store/a\n       Last 1 log lines:\n\
+            \x20      > cannot reach the cluster\n       For full logs, run:\n\
+            \x20        nix log /nix/store/a.drv\n";
+        let failing = Fake::new().rule(move |_, c| (c.args[2] == "build").then(|| exit(1, stderr)));
         let error = build(&failing, &policy, Path::new("/tmp/run"))
             .await
             .unwrap_err();
-        assert_eq!(
-            format!("{error:#}"),
-            "building the policy's hooks: `nix` failed (exit 1): \
-             error: builder for '/nix/store/a.drv' failed with exit code 1"
-        );
+        let message = error.to_string();
+        let (head, tail) = message.split_once('\n').unwrap();
+        assert_eq!(head, "building the policy's hooks failed (exit 1):");
+        assert_eq!(tail, stderr.trim_end());
     }
 
-    /// The transform under real `nix eval`, on a flake without inputs in a temporary directory:
-    /// offline, but skipped where `nix` is missing (the package build's sandbox).
+    /// The transform and the hook build under real Nix, on flakes without inputs in a temporary
+    /// directory: offline, but skipped where Nix cannot run (the package build's sandbox has no
+    /// `nix`).
     #[tokio::test]
-    async fn the_transform_splits_hook_strings_under_real_nix() {
-        if std::process::Command::new("nix")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("skipped: no nix on PATH");
+    async fn hooks_split_and_build_under_real_nix() {
+        let Ok(exec) = crate::exec::process::Process::from_env() else {
+            eprintln!("skipped: no usable seam");
             return;
-        }
-        let exec = crate::exec::process::Process::from_env().unwrap();
-        let system = system(&exec).await.unwrap();
+        };
+        let system = match system(&exec).await {
+            Ok(system) => system,
+            Err(error) => {
+                eprintln!("skipped: {error:#}");
+                return;
+            }
+        };
         let dir = tempfile::tempdir().unwrap();
         let fleet = dir.path().join("fleet");
         std::fs::create_dir(&fleet).unwrap();
         std::fs::write(fleet.join("x.sh"), "echo 3 builds running\n").unwrap();
-        let flake = format!(
-            r#"{{
-              outputs = _: let
-                multi = derivation {{
-                  name = "multi";
-                  system = "{system}";
-                  builder = "/bin/sh";
-                  args = [ "-c" "echo > $out; echo > $dev" ];
-                  outputs = [ "out" "dev" ];
-                }};
-              in {{
-                scryRollout.{system} = {{
-                  criticalUnits = [ "buildkit.service" ];
-                  hooks.post = [ multi.drvPath ];
-                  groups.nodes = {{ members = [ "node-a" ]; hooks.pre = [ "${{multi.dev}}/bin/drain" ]; }};
-                  hosts.web-a.hooks.check = [ "${{./x.sh}}" ];
-                }};
-              }};
-            }}"#
-        );
-        std::fs::write(fleet.join("flake.nix"), flake).unwrap();
         let reference = fleet.to_string_lossy();
         let names = ["node-a".to_owned(), "web-a".to_owned()];
-        let policy = read(&exec, &reference, &names).await.unwrap();
+        let read_flake = |outputs: String| {
+            std::fs::write(
+                fleet.join("flake.nix"),
+                format!("{{ outputs = _: {outputs}; }}"),
+            )
+            .unwrap();
+            read(&exec, &reference, &names)
+        };
 
+        let policy = read_flake(format!(
+            r#"let
+              multi = derivation {{
+                name = "multi";
+                system = "{system}";
+                builder = "/bin/sh";
+                args = [ "-c" "echo > $out; echo > $dev" ];
+                outputs = [ "out" "dev" ];
+              }};
+            in {{
+              scryRollout.{system} = {{
+                criticalUnits = [ "buildkit.service" ];
+                hooks.post = [ multi.drvPath ];
+                groups.nodes = {{ members = [ "node-a" ]; hooks.pre = [ "${{multi.dev}}/bin/drain" ]; }};
+                hosts.web-a.hooks.check = [ "${{./x.sh}}" ];
+              }};
+            }}"#
+        ))
+        .await
+        .unwrap();
         assert_eq!(policy.critical_units, ["buildkit.service"]);
         let script = &policy.hosts["web-a"].hooks.check[0];
         assert!(script.exe.ends_with("-x.sh"), "{script:?}");
-        assert!(script.installables.is_empty(), "{script:?}");
+        assert_eq!(script.installables, std::slice::from_ref(&script.exe));
         let drain = &policy.groups["nodes"].hooks.pre[0];
-        assert!(drain.exe.ends_with("-multi-dev/bin/drain"), "{drain:?}");
-        let [dev] = &drain.installables[..] else {
+        let dev = drain.exe.strip_suffix("/bin/drain").unwrap();
+        assert!(dev.ends_with("-multi-dev"), "{drain:?}");
+        let [dev_installable] = &drain.installables[..] else {
             panic!("{drain:?}")
         };
-        let drv = dev.strip_suffix("^dev").unwrap();
+        let drv = dev_installable.strip_suffix("^dev").unwrap();
         assert!(drv.ends_with("-multi.drv"), "{drain:?}");
         let all = &policy.hooks.post[0];
         assert_eq!(all.exe, drv);
         assert_eq!(all.installables, [format!("{drv}^*")]);
 
-        std::fs::write(fleet.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
-        assert_eq!(
-            read(&exec, &reference, &names).await.unwrap(),
-            Policy::default()
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        build(&exec, &policy, &run).await.unwrap();
+        let mut built: Vec<String> = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|entry| {
+                let link = entry.unwrap().path();
+                assert!(
+                    link.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("hooks")
+                );
+                let target = std::fs::read_link(&link).unwrap();
+                assert!(target.exists(), "{}", target.display());
+                target.to_string_lossy().into_owned()
+            })
+            .collect();
+        // `^dev` and `^*` both link the dev output.
+        built.sort();
+        built.dedup();
+        assert_eq!(built.len(), 3, "{built:?}");
+        assert!(built.contains(&script.exe), "{built:?}");
+        assert!(built.iter().any(|p| p == dev), "{built:?}");
+        assert!(built.iter().any(|p| p.ends_with("-multi")), "{built:?}");
+
+        let error = read_flake(format!(
+            r#"{{ scryRollout.{system}.hosts.web-a.hooks.check = [ {{ exe = "/x"; installables = [ ]; }} ]; }}"#
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").ends_with(
+                "error: policy hosts.web-a.hooks.check: a hook must be a string, got set"
+            ),
+            "{error:#}"
         );
+
+        let other = if system == "x86_64-linux" {
+            "aarch64-linux"
+        } else {
+            "x86_64-linux"
+        };
+        let elsewhere = read_flake(format!("{{ scryRollout.{other}.hooks.pre = [ \"/x\" ]; }}"));
+        assert_eq!(elsewhere.await.unwrap(), Policy::default());
+        assert_eq!(read_flake("{ }".into()).await.unwrap(), Policy::default());
     }
 }
