@@ -38,6 +38,20 @@ pub fn name(hook: &Hook) -> &str {
     hook.exe.rsplit('/').next().unwrap_or(&hook.exe)
 }
 
+/// Every variable of spec 15.6. A hook's command removes them all before adding those its
+/// context sets, so none it leaves unset leaks in from scry's own environment.
+const VARIABLES: [&str; 9] = [
+    "SCRY_HOST",
+    "SCRY_TARGET",
+    "SCRY_PHASE",
+    "SCRY_ACTION",
+    "SCRY_REBOOT",
+    "SCRY_TOPLEVEL",
+    "SCRY_UNITS_RESTART",
+    "SCRY_UNITS_STOP",
+    "SCRY_HOSTS",
+];
+
 /// The variables added to scry's own environment (spec 15.6).
 pub fn env(context: &Context) -> Vec<(String, String)> {
     let pairs: Vec<(&str, String)> = match *context {
@@ -91,6 +105,7 @@ pub async fn run(
     let name = name(hook);
     let mut command = Command::new(&hook.exe, [] as [&str; 0]);
     command.env = env(context);
+    command.env_remove = VARIABLES.map(str::to_owned).to_vec();
     let output = tokio::time::timeout(timeout, exec.run_lines(&Machine::Local, command, lines))
         .await
         .map_err(|_| anyhow!("`{name}`: timeout after {} s", timeout.as_secs()))??;
@@ -294,6 +309,39 @@ mod tests {
             .await;
             assert_eq!(format!("{:#}", result.unwrap_err()), error);
         }
+    }
+
+    /// The fake plays a hook whose parent exported every variable of spec 15.6 and prints the
+    /// names it sees.
+    #[tokio::test]
+    async fn variables_a_context_leaves_unset_are_unset() {
+        let fake = Fake::new().rule(|_, c| {
+            let mut seen: std::collections::BTreeSet<&str> = VARIABLES.into();
+            for key in &c.env_remove {
+                seen.remove(key.as_str());
+            }
+            seen.extend(c.env.iter().map(|(k, _)| k.as_str()));
+            Some(ok(seen.into_iter().collect::<Vec<_>>().join(" ")))
+        });
+        let env_hook = hook("/hooks/bin/env");
+        let seen = async |context: Context<'_>| {
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let stdout = run(&fake, &env_hook, &context, Duration::from_secs(5), tx).await;
+            String::from_utf8(stdout.unwrap()).unwrap()
+        };
+        let check = Context::Host {
+            host: "web-a",
+            machine: &Machine::Local,
+            phase: Phase::Check,
+            action: None,
+            toplevel: "/nix/store/x",
+            units: &Units::default(),
+        };
+        assert_eq!(
+            seen(check).await,
+            "SCRY_HOST SCRY_PHASE SCRY_TARGET SCRY_TOPLEVEL SCRY_UNITS_RESTART SCRY_UNITS_STOP"
+        );
+        assert_eq!(seen(run_context()).await, "SCRY_HOSTS SCRY_PHASE");
     }
 
     #[tokio::test(start_paused = true)]
