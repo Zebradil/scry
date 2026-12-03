@@ -61,3 +61,34 @@ Terms as used in the spec, code, issues and docs. Prefer these over synonyms.
 - **Report**: the structured result of a run: every configuration with its status and sections, plus the
   shared changes. Every output format renders a report.
 - **Command seam**: the single interface through which every external command runs, real or faked.
+
+Apply mode (spec 15):
+
+- **Apply mode** (`--apply`): deployed mode followed by prepare, approval and execution. Not a third
+  **mode**: the old side is still the current system. **Review** is everything before prepare, and
+  stays read-only.
+- **Host**: a configuration in apply mode, seen as the machine it is activated on.
+- **Prepare**: per host, copy the new toplevel to the target, run `dry-activate` and read the boot
+  facts as root, run check hooks. Writes only store paths.
+- **Impact**: what activating a host's new toplevel does: one class (`unchanged`, `config only`,
+  `restarts`, `reboot`, `offline`, `prepare failed`, `apply unsupported`) with the unit lists,
+  reboot reasons and facts behind it.
+- **Reboot reason**: why a host needs a reboot: `kernel`, `initrd`, `kernel-modules` or `systemd`
+  differ from the booted system, or a switch inhibitor changed.
+- **Critical unit**: a unit whose stop or restart is highlighted: a built-in set plus the policy's
+  `criticalUnits`. Highlights only; never blocks.
+- **Action**: what execution does to a chosen host: `switch`, `boot` or `reboot` (`boot`, then
+  reboot). An unchecked host is skipped.
+- **Policy**: the fleet's rollout rules, the flake output `scryRollout.<system>`: groups, `after`
+  edges, hooks, critical units, timeouts. Missing means every host in parallel, no hooks.
+- **Group**: an ordered set of hosts activated at most `concurrency` at a time, in member order.
+- **Lane**: a chain of hosts and groups that runs independently of the others; the order preview
+  separates lanes with `‖`.
+- **Hook**: an executable from the policy, run on this machine at a host's `check`, `pre` or `post`
+  phase (or around the whole run); a non-zero exit fails the host.
+- **Fact**: a check hook's trimmed stdout, shown with the host's impact.
+- **Plan**: the chosen hosts with their actions and the order the scheduler runs them in; the
+  **planned toplevel** is the reviewed new toplevel of a host.
+- **Verified**: a host whose planned toplevel is running (or booted), with a new boot ID after a
+  reboot, no new failed unit and passing post hooks. Otherwise it **failed**; a host held back by a
+  failure is **blocked**; one cut off by a second Ctrl-C is **interrupted**.

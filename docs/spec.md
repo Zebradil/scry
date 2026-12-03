@@ -1,6 +1,6 @@
 # scry specification
 
-Status: settled 2026-11-12. Terms follow [`GLOSSARY.md`](../GLOSSARY.md). Record decisions you make while
+Status: settled 2026-11-12; apply mode (15) settled 2026-12-03. Terms follow [`GLOSSARY.md`](../GLOSSARY.md). Record decisions you make while
 implementing as ADRs in [`docs/adr/`](adr/), with measurements where a decision rests on one.
 
 This spec sets behaviour and hard constraints. It leaves internal structure open: module layout,
@@ -42,6 +42,11 @@ It answers two questions with the same core:
 Results go to a TUI with a configuration list and an expandable detail pane when stdout is a terminal,
 to plain text otherwise, or to JSON on request. Changes that appear identically in several
 configurations are grouped, so a fleet-wide bump reads once.
+
+With `--apply` (section 15), the same run goes on to roll the reviewed change out: it copies and
+inspects each new toplevel, shows each host's impact with a checkbox, and activates the chosen hosts
+in the order and with the procedure the fleet's policy sets. Without `--apply`, nothing is written
+to any machine.
 
 ## 3. User stories
 
@@ -121,11 +126,23 @@ Maintainer:
 32. As a maintainer, I want no environment-specific names in code, docs or fixtures, so that
     publishing the repository is a licence decision only.
 
+Operator, apply mode (section 15):
+
+33. As an operator, I want to roll out the change I just reviewed from the same screen, so that the
+    toplevel activated is the toplevel I approved.
+34. As an operator, I want each host's impact before I choose (configuration only, unit restarts
+    with critical units flagged, reboot required, offline), so that I pick hosts knowingly.
+35. As an operator, I want the fleet's rollout order and per-host procedure (groups rolled one at a
+    time, drain and readiness hooks, `after` edges) kept in the fleet repository, so that every
+    rollout follows it.
+36. As an operator, I want a live log with a progress bar per host, every host verified afterwards,
+    and a failure to stop what depends on it, so that a bad rollout stops early and visibly.
+
 ## 4. Command line
 
 ```text
-scry colmena [--on SEL] [--base REV | --build-on-target] [--no-build] [COMMON]
-scry flake [REF] [--on SEL] [--target NAME=TARGET]... [--base REV] [--no-build] [COMMON]
+scry colmena [--on SEL] [--base REV | --build-on-target] [--no-build] [--apply] [COMMON]
+scry flake [REF] [--on SEL] [--target NAME=TARGET]... [--base REV] [--no-build] [--apply] [COMMON]
 scry paths [--target TARGET] OLD NEW [COMMON]
 scry completions SHELL
 
@@ -273,7 +290,7 @@ temporary directory. A side whose toplevel is missing fails as in section 9.
 | `--expand-churn` | off | Show hash-only and version-only groups expanded (text) or open (TUI). |
 | `--word-highlight` | `dim` | How changed words stand out in a paired hunk line (7.3). Text and TUI only. |
 | `--exit-code` | off | Exit codes follow `diff(1)`: 1 for changes, 2 for trouble (4.7). |
-| `--jobs` | 16 | Configurations fetched at once. Unmeasured default. |
+| `--jobs` | 16 | Configurations fetched at once; with `--apply` also prepared and activated at once (15.8). Unmeasured default. |
 | `--eval-jobs` | CPU count | Concurrent `nix eval` / `colmena eval` calls. One NixOS evaluation takes about one core and 1 GB. |
 | `--timeout` | 60 | Seconds per configuration for the fetch phase (section 6). Builds and evaluations have no timeout. Unmeasured default. |
 | `--max-file-size` | 1048576 | Files larger than this on either side are reported without content. |
@@ -295,6 +312,8 @@ TUI. A configuration **has changes** when old ≠ new, which includes `absent-at
 | Usage error (bad flags, unknown selection pattern, `--base` outside a git checkout) | 2 | 2 |
 
 With `--exit-code` the codes follow `diff(1)`: `0` same, `1` different, `2` trouble.
+
+Apply mode has its own codes (15.10).
 
 A broken pipe on stdout ends the run quietly with the exit code it would have had.
 
@@ -340,6 +359,10 @@ toplevel probes (section 6.2):
 
 ### 6.1 Hard constraints
 
+Review is read-only (user story 8). These constraints hold for every command of the review; apply
+mode extends them only where section 15 says so: `nix copy` over `ssh-ng://` (15.3), root steps
+through `sudo` (15.11) and the writes of 15.3 and 15.8.
+
 - **Transport**: commands run on a target through the `ssh` binary, never through an in-process SSH
   library and never through `nix --store ssh://` or `ssh-ng://`. Measured on a NixOS server with a
   709-path closure: `ssh host nix path-info --json -r` took 1.4 s, and the same through
@@ -382,7 +405,7 @@ toplevel probes (section 6.2):
 - **Nix flags**: every `nix` invocation passes `--extra-experimental-features nix-command`, so machines
   without it enabled work. Invocations that take a flake reference (local evaluation and builds) pass
   `--extra-experimental-features 'nix-command flakes'`.
-- **Read-only**: nothing is written on any target: no copy, no GC root, no profile change, no temporary
+- **Read-only**: in review, nothing is written on any target: no copy, no GC root, no profile change, no temporary
   file. Temporary files on this machine go to the system temporary directory and are removed.
 - **Locality**: a side on this machine runs the same commands without `ssh`.
 - **Round trips**: per configuration and per machine that holds a side, at most
@@ -888,6 +911,7 @@ transient notice.
   `i` close it. It works from the hunks in the report, never the full file contents.
 - Quitting while configurations are still fetching counts those as failed (4.7).
 - Mouse support, light-theme detection and truecolour are out of scope.
+- With `--apply`, rows gain checkboxes and impacts, and Space, `o` and `a` act as in 15.7.
 
 ### 8.5 Colour
 
@@ -952,7 +976,13 @@ three. Completion is dynamic and silent on any error:
 - **Fixtures** are synthetic and small, hand-written, with placeholder names such as `web-a` and
   `cache.example`. No captured production data.
 - **Fixture run mode**: a build option or hidden flag runs the full UI against a synthetic fleet served
-  by the fake seam, for demos and manual checks.
+  by the fake seam, for demos and manual checks. It includes apply scenarios: a host that reboots, a
+  group rolled one at a time, a failing hook, an offline host.
+- **Apply mode**: the `dry-activate` reader is tested on `switch-to-configuration-ng`'s output lines
+  (15.3), including unknown lines; the scheduler is pure and tested without I/O on groups,
+  concurrency, `after` edges, unselected hosts, cycles and failure propagation (15.8, 15.9); policy
+  validation on each error of 15.5; execution and verification on a stateful fake seam where a
+  reboot changes the boot ID and `/run/booted-system`.
 
 ### 11.1 Acceptance checks on real machines
 
@@ -978,6 +1008,9 @@ Before 1.0, run and record each in an ADR:
 10. Connection sharing: one SSH handshake per target per run, also with a user `ControlPath` in
     `~/.ssh/config`; the run leaves no master process and no socket directory behind; and
     `NIX_SSHOPTS="-o ControlMaster=no"` turns sharing off.
+11. Apply mode on a real fleet, staged: the fixture fleet; prepare only (quit at approval); one
+    `config only` host; a full rollout with a group that reboots one host at a time and a host
+    drained by hooks.
 
 ## 12. Heuristics
 
@@ -995,6 +1028,11 @@ Every heuristic in one place. Change a value only with a measurement recorded in
 | `--eval-jobs` | CPU count | one NixOS evaluation takes about one core and 1 GB, observed, not benchmarked |
 | `--timeout` | 60 s | unmeasured |
 | Scroll margin | 5 lines | judgement |
+| Apply `activation` timeout | 600 s | judgement, unmeasured |
+| Apply `rebootDown` / `rebootUp` | 120 s / 600 s | judgement, unmeasured |
+| Apply `settle` (`is-system-running --wait`) | 300 s | judgement, unmeasured |
+| Apply `hook` timeout | 1800 s | judgement: a drain or a builder wait can be slow |
+| Reboot poll interval | 5 s | judgement |
 
 ## 13. Packaging and conventions
 
@@ -1018,8 +1056,293 @@ Every heuristic in one place. Change a value only with a measurement recorded in
 - Derivation-level diffs (`nix-diff` style).
 - Markdown output for PR comments. The JSON report makes it a renderer later.
 - A build plan (what a build will compile or fetch).
-- Copying closures to targets, building on demand from the UI, activating or switching.
+- Building on demand from the UI.
+- In apply mode: recovery after a failure (rollback, retry), unattended runs without a terminal,
+  activating nix-darwin or home-manager closures, colmena `deployment.keys` and other deployer-only
+  extras, signing copied paths.
 - Comparing two sides on two different remote machines from the command line. The core does not
   assume co-location, so this is a flag later.
 - Home-manager used as a NixOS or nix-darwin module: its generation is not a toplevel.
 - Mouse support, light-theme detection, truecolour.
+
+## 15. Apply mode (`--apply`)
+
+Settled 2026-12-03 (ADR 0080). Review stays the default and stays read-only (6.1). `--apply` adds a
+second half to a deployed-mode run: after the review, it copies each new toplevel to its target,
+inspects what activating it would do, lets the operator pick hosts, and activates them in the order
+and with the procedure the fleet's **policy** sets. Activation is native: scry runs the same few
+commands colmena, deploy-rs and `nixos-rebuild` run underneath, so a source only supplies
+inventory (name, toplevel, target, tags), and the toplevel activated is the toplevel reviewed.
+
+### 15.1 Command line
+
+```text
+scry colmena --apply [--on SEL] [--build-on-target] [--no-build] [--jobs N] [COMMON]
+scry flake [REF] --apply [--on SEL] [--target NAME=TARGET]... [--no-build] [--jobs N] [COMMON]
+```
+
+- `--apply` is a usage error (exit 2) together with `--base`, `--format text`, `--format json` or
+  `--exit-code`, and `scry paths` does not take it. Approval needs the TUI: when stdin or stdout is
+  not a terminal, `--apply` is a usage error (`--apply needs a terminal`). There is no unattended
+  mode.
+- `--jobs` bounds both the review fetch and, in apply mode, prepare and the hosts activated at once
+  outside groups (15.8).
+- Applying is for NixOS closures. A configuration of another closure kind stays review-only and
+  shows `apply unsupported` (15.4).
+- A configuration without a target (this machine) can be applied without `ssh`, as 6.1's locality
+  rule says, but never with the action `reboot`: scry would end its own run.
+
+### 15.2 Phases
+
+1. **Inventory**, **build** and **review**: as without `--apply` (4, 6). The TUI opens after the
+   build step, as in 8.4.
+2. **Policy**: evaluated once, beside the inventory (15.5). An invalid policy is a fatal error before
+   the build.
+3. **Prepare**: per configuration whose review is `done`, up to `--jobs` at once, while the TUI shows
+   the review (15.3).
+4. **Approve**: checkboxes, actions and the order preview in the TUI; the confirm key starts
+   execution (15.7).
+5. **Execute** and **verify**: the TUI closes, and a log with progress bars runs until every chosen
+   host is verified, failed or blocked (15.8–15.10).
+
+Quitting the TUI before confirming changes nothing on any machine beyond what prepare wrote (15.3).
+
+### 15.3 Prepare
+
+Per configuration whose review status is `done`. A configuration whose review is `no-changes` is
+`unchanged`; one whose review failed is `offline` when the error is an ssh failure (exit 255, 9)
+and `prepare failed` with the review's error otherwise. Prepare steps, in order:
+
+1. **Copy**: `nix copy --substitute-on-destination --to ssh-ng://<target> <toplevel>`, run on this
+   machine. Skipped when the new side is already on its target (`buildOnTarget`,
+   `--build-on-target`, or a configuration without a target). Its ssh reuses the run's connection
+   to the target: `NIX_SSHOPTS` for the child is the user's `NIX_SSHOPTS`, then the hive's
+   `sshOptions` and `-p <port>`, then scry's multiplexing options (6.1). The copy has no timeout,
+   like a build.
+2. **Inspect**: one round trip as root (15.11) on the target that runs
+   `<toplevel>/bin/switch-to-configuration dry-activate` and reads: the link targets of `kernel`,
+   `initrd`, `kernel-modules` and `systemd` under `/run/booted-system` and under the new toplevel;
+   `switch-inhibitors` under `/run/current-system` and under the new toplevel (absent reads as
+   `{}`); the boot ID (`/proc/sys/kernel/random/boot_id`); the failed units
+   (`systemctl --failed --plain --no-legend`, first column). `--timeout` bounds this step.
+3. **Check hooks** of the host and its group, on this machine (15.6). Each one's stdout, trimmed,
+   becomes a **fact** shown with the host, such as `3 builds running`. A failing check hook fails
+   prepare for that host.
+
+A failed step stops that host's prepare: it shows `prepare failed: <error>` and cannot be selected.
+Prepare writes only store paths on the target. The copied closure gets no GC root until the system
+profile points at it (15.8); a garbage collection in between fails that host at execution with the
+missing-path error (9). `dry-activate` runs the dry-run parts of activation scripts, which may print
+lines of their own (sops-nix does).
+
+**Reading `dry-activate`** (its output is on stderr; nixpkgs `switch-to-configuration-ng`). Lines of
+the shape `would <verb> the following units: <a>, <b>` fill the unit lists for the verbs `stop`,
+`restart`, `reload` and `start`; `would restart systemd` sets the systemd restart. Every other line
+is ignored, including `would NOT stop the following changed units`, the `user units` lines, the
+swap-device lines and lines of activation scripts. A non-zero exit fails prepare with its first
+stderr line.
+
+### 15.4 Impact
+
+The impact of a configuration is one class, plus the unit lists, reboot reasons and facts behind
+it.
+
+| Class | When | Default | Selectable |
+|---|---|---|---|
+| `unchanged` | review `no-changes`: same toplevel | unchecked | no |
+| `config only` | prepared, no reboot reason, all unit lists empty, no systemd restart | checked, `switch` | yes |
+| `restarts` | prepared, no reboot reason, some unit list non-empty or a systemd restart | checked, `switch` | yes |
+| `reboot` | prepared, at least one reboot reason | checked, `reboot` | yes |
+| `offline` | the review's ssh failed | — | no |
+| `prepare failed` | review error other than ssh, or a failed prepare step | — | no |
+| `apply unsupported` | closure kind other than NixOS | — | no |
+
+- **Reboot reasons**: `kernel`, `initrd`, `kernel-modules` or `systemd` link targets differ between
+  `/run/booted-system` and the new toplevel (compared with the booted system, not the current one,
+  so a host already switched but not rebooted still asks for a reboot); or `switch-inhibitors`
+  differ, where a key present in both files changed value, as nixpkgs' own pre-switch check
+  compares them. A changed inhibitor makes `switch-to-configuration switch` refuse, so the action
+  `switch` is not offered for that host.
+- **Critical units**: a built-in set, `sshd.service`, `systemd-networkd.service`,
+  `NetworkManager.service`, `tailscaled.service`, `nix-daemon.service`, `dbus.service` and a
+  systemd restart, plus the policy's `criticalUnits` for the run, the host's group and the host. A
+  critical unit in the `stop` or `restart` list is shown red. Criticality only highlights; it never
+  blocks.
+- **Actions**: `switch` (activate now), `boot` (activate at the next boot, no reboot) and `reboot`
+  (`boot`, then reboot now). An unchecked host is skipped.
+
+### 15.5 Policy
+
+The policy is a flake output of the fleet repository, evaluated on this machine:
+
+```sh
+nix eval --json <flake>#scryRollout.<system> --apply <transform>
+```
+
+`<flake>` is the hive's directory for `scry colmena` (a hive without `flake.nix` has no policy) and
+`REF` for `scry flake`; `<system>` is this machine's (`nix config show system`). `<transform>` is a
+scry-provided function that replaces every hook string by `{ exe, drvs }`: `exe` the string without
+its context, `drvs` the derivations its context names (`builtins.getContext`). A missing
+`scryRollout` or `scryRollout.<system>` (stderr says `does not provide attribute`) is the default
+policy: every host in parallel under `--jobs`, no hooks, built-in critical units, default timeouts.
+Any other evaluation failure is fatal.
+
+Schema (every attribute optional; unknown attributes are an error):
+
+```nix
+scryRollout.<system> = {
+  criticalUnits = [ "<unit>" ];        # added for every host
+  hooks = { pre = [ hook ]; post = [ hook ]; };   # around the whole run; no check
+  timeouts = { activation = 600; rebootDown = 120; rebootUp = 600; settle = 300; hook = 1800; };
+  groups.<group> = {
+    members = [ "<configuration>" ];   # in activation order
+    concurrency = 1;                   # members activated at once; default 1
+    criticalUnits = [ ];
+    hooks = { check = [ ]; pre = [ ]; post = [ ]; };   # run per member
+    timeouts = { };
+  };
+  hosts.<configuration> = { criticalUnits = [ ]; hooks = { check; pre; post; }; timeouts = { }; };
+  after.<host or group> = [ "<host or group>" ];   # left side starts after the right side ends
+};
+```
+
+A **hook** is a string naming an executable, usually `lib.getExe` of a `writeShellApplication`, so
+it is pinned with the flake and carries its runtime inputs. scry builds every hook's `drvs` on this
+machine (`nix build --no-link '<drv>^*'`) before prepare; a failed build is fatal.
+
+Validation, each a fatal error naming the offender: a group member or `hosts` key that names no
+configuration of the source; a configuration in two groups; a group and a configuration with the
+same name; an `after` name that is neither; an `after` cycle; `concurrency` below 1; a `check` hook
+at the run level; a timeout below 1 s. Names refer to configurations of the source, selected or
+not, so `--on` never makes a policy invalid.
+
+Per host, hooks run in the order run level (`pre` only, once), group, host; `post` runs in the
+reverse order: host, group, run level. Timeouts and critical units merge host over group over run
+level over the defaults (12).
+
+### 15.6 Hooks
+
+A hook runs on this machine, with `stdin` closed. Its stdout and stderr lines stream into the log
+under the host's prefix (15.10). Exit 0 means go on; anything else, or its timeout, fails the host
+(run-level hooks: the run). Environment, added to scry's own:
+
+| Variable | Value |
+|---|---|
+| `SCRY_HOST` | the configuration name; empty for run-level hooks |
+| `SCRY_TARGET` | `[user@]host` for the hook's own `ssh`; empty for run-level hooks and local configurations |
+| `SCRY_PHASE` | `check`, `pre` or `post` |
+| `SCRY_ACTION` | `switch` or `boot` (`reboot` is `boot` plus `SCRY_REBOOT=1`); empty in `check` |
+| `SCRY_REBOOT` | `1` when the host reboots, else `0` |
+| `SCRY_TOPLEVEL` | the new toplevel |
+| `SCRY_UNITS_RESTART`, `SCRY_UNITS_STOP` | space-separated unit names from `dry-activate` |
+
+Run-level hooks get `SCRY_PHASE` and `SCRY_HOSTS`, the chosen hosts space-separated.
+
+### 15.7 Approval
+
+When prepare is done for a configuration, the TUI's list row gains a checkbox and the impact:
+
+```text
+[x] node-a   reboot    kernel, systemd
+[x] web-a    restarts  4 units (sshd.service)
+    web-b    offline
+    db-a     unchanged
+```
+
+The detail pane shows the review as before, with an **Activation** block above the sections: the
+class, the action, the reboot reasons, the unit lists by verb (critical ones red) and the facts.
+Rows still preparing show `preparing…`. A one-line summary of the current choice stays in the hint
+line: `apply 6 hosts (3 reboot): node-a → node-b → node-c ‖ builder-a ‖ web-a, web-c`, with groups in
+order, `‖` between independent lanes and `after` edges as lane order.
+
+| Key | Action |
+|---|---|
+| Space | In the list: toggle the selected host's checkbox (no effect on a row that cannot be selected). In detail, as in 8.4 |
+| `o` | Cycle the selected host's action through the actions it offers |
+| `a` | Arm: the hint line reads `press a again to apply, any other key cancels`. `a` again starts execution while prepare is done for every checked host; otherwise it reads `still preparing` |
+| `q`, Ctrl-C | Quit without applying |
+
+With no host checked, `a` reads `nothing to apply`. Every other key acts as in 8.4.
+
+### 15.8 Execution
+
+The TUI closes; the terminal returns to normal mode. A scheduler runs the chosen hosts:
+
+- A group's members start in `members` order, at most `concurrency` at once. Hosts in no group run
+  at once up to `--jobs`.
+- `after.X = [ Y ]`: X (a host, or every member of a group) starts after Y (a host, or every member
+  of a group) has ended. A Y that is unchecked, unchanged, offline or not selected does not hold X
+  back.
+- The run-level `pre` hooks run before the first host starts, the run-level `post` hooks after the
+  last one ends, also when a host failed.
+
+Per host, in order (root commands per 15.11):
+
+1. `pre` hooks.
+2. `nix-env -p /nix/var/nix/profiles/system --set <toplevel>`.
+3. `systemd-run -E LOCALE_ARCHIVE -E NIXOS_INSTALL_BOOTLOADER --collect --no-ask-password --pipe
+   --quiet --service-type=exec --unit=scry-switch-to-configuration --wait
+   <toplevel>/bin/switch-to-configuration <switch|boot>`, as `nixos-rebuild` does on a remote host,
+   so the switch survives a dropped ssh connection. If the connection drops while it runs (a
+   network restart), scry reconnects and polls `systemctl is-active
+   scry-switch-to-configuration.service` until it is inactive, then goes on to verification, which
+   decides. A non-zero exit fails the host with its last stderr line.
+4. For `reboot`: `systemctl reboot`, then wait for the target's ssh to stop answering
+   (`rebootDown`), then to answer again (`rebootUp`), polling every 5 s with a fresh connection
+   each try. A reboot ends the run's shared connection to that target (ADR 0010): scry drops that
+   master and opens a new one.
+5. Verification (15.9).
+6. `post` hooks.
+
+Execution writes the system profile, activates, and reboots; nothing else on the target.
+
+### 15.9 Verification and failure
+
+A host is **verified** when all of these hold, else it **failed** with the first that did not:
+
+- The planned toplevel is what `/run/current-system` resolves to after `switch`,
+  `/nix/var/nix/profiles/system` after `boot`, and both `/run/booted-system` and
+  `/run/current-system` after `reboot`.
+- After a reboot, the boot ID differs from the one prepare read.
+- `systemctl is-system-running --wait` prints `running` or `degraded` within `settle`.
+- No unit is failed that was not failed in prepare's snapshot.
+- Every `post` hook exits 0.
+
+A failure stops the failed host's procedure where it is (its `post` hooks do not run, so a drained
+node stays drained for the operator to look at). The scheduler then starts no further member of
+that host's group and no host that has an `after` edge to the host or its group, directly or
+transitively; those end **blocked** with `blocked by <host>`. Hosts on independent lanes finish.
+Recovery is out of scope (14).
+
+### 15.10 Output, interrupts, exit codes
+
+**Output**: one log line per event, `HH:MM:SS <host> <step> <message>`, the host coloured (8.5),
+hook output indented under it; failures red, verified green. Below the log, one progress bar per
+host shows its current step and elapsed time, pinned at the bottom, with the log scrolling above
+(indicatif `MultiProgress`). When stderr is not a terminal or colour is off, there are no bars and
+no colour. The log goes to stderr. At the end, a summary lists every chosen host with `verified`,
+`failed: <reason>`, `blocked by <host>` or `interrupted`.
+
+**Ctrl-C** (or `SIGTERM`, `SIGHUP`): the first starts no further host and prints `stopping: started
+hosts finish`; hosts already started run their whole procedure, through `post` hooks, and the
+run-level `post` hooks run. The second stops waiting: running hooks are killed, hosts not yet ended
+are reported `interrupted`, run-level `post` hooks are not run, and the run exits. An activation
+already handed to `systemd-run` keeps running on its target.
+
+**Exit codes**: 0 when every chosen host is verified, or when the operator quit at approval; 1 when
+any host failed, was blocked or interrupted, or a run-level hook failed; 2 for usage errors.
+
+### 15.11 Privilege and commands on a target
+
+- When the target user is `root`, root steps run as they are. Otherwise a root step is
+  `sudo -n sh -c '<script>'`, built with the rules of 6.1 (login shell, `PATH`). `sudo` never
+  prompts: a password requirement fails that host's prepare with `passwordless sudo required on
+  <target>`.
+- Root steps: the prepare inspection (15.3 step 2, since `switch-to-configuration` refuses to run
+  as another user, even for `dry-activate`), `nix-env --set`, `systemd-run`, `systemctl reboot`.
+  Verification reads need no root.
+- `nix copy` needs the target user to be trusted by the target's Nix daemon (`trusted-users`), or
+  the paths signed by a key it trusts. scry does not sign.
+- Allowed commands on a target in apply mode, beyond 6.1's list: `sudo`, `nix-env`,
+  `systemd-run`, `systemctl`, the new toplevel's `switch-to-configuration`, and `nix-daemon
+  --stdio` for `nix copy`. Every one goes through the command seam (11).
