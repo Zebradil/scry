@@ -295,7 +295,7 @@ pub struct Lane {
 pub struct Stage {
     pub group: Option<String>,
     pub hosts: Vec<String>,
-    /// 1 renders as `a → b`, more as `a, b`.
+    /// A group with concurrency 1 renders as `a → b`; any other stage as `a, b` (spec 15.7).
     pub concurrency: usize,
 }
 
