@@ -28,6 +28,14 @@ const RED: Style = fg(Color::Red);
 const GREEN: Style = fg(Color::Green);
 const YELLOW: Style = fg(Color::Yellow);
 
+/// Bar templates; a waiting bar leaves the elapsed column (`00:00:00`) blank.
+const WAITING: &str = "{prefix}          {wide_msg}";
+const RUNNING: &str = "{prefix} {elapsed_precise} {wide_msg}";
+
+fn bar_style(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template).expect("a valid template")
+}
+
 const fn fg(color: Color) -> Style {
     Style {
         color: Some(color),
@@ -56,18 +64,16 @@ struct Bars {
 
 impl Progress<io::Stderr> {
     /// The log on stderr, coloured per `render::color_enabled` for stderr; bars only when
-    /// stderr is a terminal and colour is on.
+    /// colour is on and stderr is a terminal indicatif can draw on.
     pub fn stderr(choice: cli::Color, no_color: Option<&OsStr>) -> Self {
         let terminal = io::stderr().is_terminal();
         let color = crate::render::color_enabled(choice, no_color, terminal);
-        let mut progress = Self::new(io::stderr(), color, Box::new(local_clock));
-        if color && terminal {
-            progress.bars = Some(Bars {
-                multi: MultiProgress::new(),
-                hosts: HashMap::new(),
-            });
+        let progress = Self::new(io::stderr(), color, Box::new(local_clock));
+        if color {
+            progress.with_bars(MultiProgress::new())
+        } else {
+            progress
         }
-        progress
     }
 }
 
@@ -86,6 +92,18 @@ impl<W: Write> Progress<W> {
         }
     }
 
+    /// Bars on `multi`, unless indicatif hides it (not a terminal, `TERM=dumb` or unset): its
+    /// `println` would then drop the log.
+    fn with_bars(mut self, multi: MultiProgress) -> Self {
+        if !multi.is_hidden() {
+            self.bars = Some(Bars {
+                multi,
+                hosts: HashMap::new(),
+            });
+        }
+        self
+    }
+
     pub fn event(&mut self, event: &Event) -> io::Result<()> {
         match event {
             Event::Started { hosts } => {
@@ -95,14 +113,12 @@ impl<W: Write> Progress<W> {
                     .map(|h| escape(h).width())
                     .fold(RUN.len(), usize::max);
                 if let Some(bars) = &mut self.bars {
-                    let style = ProgressStyle::with_template("{prefix} {elapsed:>4} {wide_msg}")
-                        .expect("a valid template");
+                    let style = bar_style(WAITING);
                     for host in hosts {
                         let bar = bars.multi.add(ProgressBar::new_spinner());
                         bar.set_style(style.clone());
                         bar.set_prefix(render(self.color, host_spans(host, self.width)));
                         bar.set_message("waiting");
-                        bar.enable_steady_tick(Duration::from_secs(1));
                         bars.hosts.insert(host.clone(), (bar, false));
                     }
                 }
@@ -130,10 +146,12 @@ impl<W: Write> Progress<W> {
                 let label = step_label(step);
                 if let Some((bar, started)) = self.bars.as_mut().and_then(|b| b.hosts.get_mut(host))
                 {
-                    // Elapsed time counts from the host's first step after waiting.
+                    // Elapsed time counts, and ticks, from the host's first step after waiting.
                     if !*started && *step != Step::Waiting {
                         *started = true;
+                        bar.set_style(bar_style(RUNNING));
                         bar.reset_elapsed();
+                        bar.enable_steady_tick(Duration::from_secs(1));
                     }
                     bar.set_message(escape(&label));
                 }
@@ -144,8 +162,13 @@ impl<W: Write> Progress<W> {
             }
             Event::Ended { host, outcome } => {
                 let (text, style) = outcome_text(outcome);
-                if let Some((bar, _)) = self.bars.as_ref().and_then(|b| b.hosts.get(host)) {
-                    bar.finish_with_message(render(self.color, vec![span(&text, style)]));
+                // The outcome is in the log; dropping the bar keeps running hosts within the
+                // screen height indicatif draws.
+                if let Some(bars) = &mut self.bars
+                    && let Some((bar, _)) = bars.hosts.remove(host)
+                {
+                    bar.finish_and_clear();
+                    bars.multi.remove(&bar);
                 }
                 self.outcomes.insert(host.clone(), outcome.clone());
                 self.log(Some(host), text, style)
@@ -154,10 +177,15 @@ impl<W: Write> Progress<W> {
             Event::Finished => {
                 self.log(None, "finished".into(), Style::PLAIN)?;
                 self.summary()?;
-                match &self.bars {
-                    Some(bars) => bars.multi.clear(),
-                    None => Ok(()),
+                // A bar left unfinished would keep ticking below the summary.
+                if let Some(bars) = &mut self.bars {
+                    for (bar, _) in bars.hosts.values() {
+                        bar.finish_and_clear();
+                    }
+                    bars.hosts.clear();
+                    bars.multi.clear()?;
                 }
+                Ok(())
             }
         }
     }
@@ -468,17 +496,99 @@ mod tests {
         assert_ne!(time, "--:--:--");
     }
 
+    /// A terminal indicatif draws on, recording what it writes.
+    #[derive(Debug, Clone, Default)]
+    struct Screen(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl indicatif::TermLike for Screen {
+        fn width(&self) -> u16 {
+            80
+        }
+        fn move_cursor_up(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_down(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_right(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_left(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&self, s: &str) -> io::Result<()> {
+            self.write_str(&format!("{s}\n"))
+        }
+        fn write_str(&self, s: &str) -> io::Result<()> {
+            self.0.lock().unwrap().push_str(s);
+            Ok(())
+        }
+        fn clear_line(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn with_screen(screen: &Screen) -> Progress<io::Sink> {
+        let target = indicatif::ProgressDrawTarget::term_like(Box::new(screen.clone()));
+        Progress::new(io::sink(), true, clock()).with_bars(MultiProgress::with_draw_target(target))
+    }
+
     #[test]
-    fn bars_take_every_event() {
-        let mut progress = Progress::new(io::sink(), true, clock());
-        progress.bars = Some(Bars {
-            multi: MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden()),
-            hosts: HashMap::new(),
-        });
+    fn hidden_terminal_keeps_the_log_without_bars() {
+        let mut out = Vec::new();
+        let hidden = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+        let mut progress = Progress::new(&mut out, true, clock()).with_bars(hidden);
+        assert!(progress.bars.is_none());
         for event in run() {
             progress.event(&event).unwrap();
         }
-        let bars = progress.bars.unwrap();
-        assert!(bars.hosts.values().all(|(bar, _)| bar.is_finished()));
+        drop(progress);
+        assert_eq!(
+            String::from_utf8(out).unwrap().replace('\x1b', "\\e"),
+            log(true)
+        );
+    }
+
+    #[test]
+    fn bars_follow_hosts_and_the_log_goes_above() {
+        let screen = Screen::default();
+        let mut progress = with_screen(&screen);
+        let events = run();
+        let mut bars = Vec::new();
+        for event in &events {
+            progress.event(event).unwrap();
+            let open = &progress.bars.as_ref().unwrap().hosts;
+            if let Event::Started { hosts } = event {
+                bars = hosts.iter().map(|h| open[h].0.clone()).collect();
+                assert!(open.values().all(|(_, started)| !started));
+            }
+            // An ended host's bar is gone at once, blocked hosts included.
+            if let Event::Ended { host, .. } = event {
+                assert!(!open.contains_key(host));
+            }
+        }
+        assert!(bars.iter().all(ProgressBar::is_finished));
+        let screen = screen.0.lock().unwrap();
+        assert!(screen.contains("12:00:33"));
+        assert!(screen.contains("blocked by node-b"));
+    }
+
+    #[test]
+    fn interrupted_bars_finish_with_the_run() {
+        let screen = Screen::default();
+        let mut progress = with_screen(&screen);
+        progress
+            .event(&Event::Started {
+                hosts: vec!["web-a".into()],
+            })
+            .unwrap();
+        progress.event(&step("web-a", Step::Verify)).unwrap();
+        let bar = progress.bars.as_ref().unwrap().hosts["web-a"].0.clone();
+        progress.event(&Event::Finished).unwrap();
+        assert!(bar.is_finished());
+        assert!(progress.bars.unwrap().hosts.is_empty());
     }
 }
