@@ -68,10 +68,11 @@ pub fn approve(
     let mut app = App::new(header.mode, names, options);
     app.approval = Some(Approval::new(policy, jobs));
     let app = drive(app, &mut events, Some(&mut impacts), quit)?;
+    // A signal in the poll where the confirming `a` lands still quits.
     let chosen = app
         .approval
         .as_ref()
-        .filter(|a| a.confirmed)
+        .filter(|a| a.confirmed && !quit.load(Ordering::Relaxed))
         .map(Approval::chosen);
     Ok(Approved {
         review: finish(app, &mut events),
@@ -110,7 +111,10 @@ fn drive(
         if !term::poll(Duration::from_millis(100))? {
             continue;
         }
+        let armed = app.approval.as_ref().is_some_and(|a| a.armed.is_some());
         match term::read()? {
+            // A held `a` must not confirm what it armed.
+            Event::Key(event) if armed && event.kind == KeyEventKind::Repeat => continue,
             Event::Key(event) if event.kind != KeyEventKind::Release => app.key(key(event)),
             Event::Resize(..) => {}
             _ => continue,

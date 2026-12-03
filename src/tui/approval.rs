@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use crate::apply::schedule::Schedule;
 use crate::apply::types::{Action, Class, Impact, Policy, Prepared, Preview, RebootReason, Stage};
@@ -11,13 +12,20 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::render::view::{self, Color, Kind, Node, Span, Style};
 
+/// The hint after the first `a` (spec 15.7).
+pub const ARMED: &str = "press a again to apply, any other key cancels";
+
+/// An `a` this soon after the one that armed re-arms rather than confirms: longer than a key's
+/// initial auto-repeat delay (about 0.4–0.7 s by default), longer than a paste.
+pub const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+
 pub struct Approval {
     policy: Policy,
     jobs: NonZeroUsize,
     /// Prepare results by configuration name.
     hosts: BTreeMap<String, Host>,
-    /// The first `a` was pressed: the next key confirms or cancels.
-    pub armed: bool,
+    /// When `a` armed the confirm: the next key confirms or cancels.
+    pub armed: Option<Instant>,
     /// The second `a` was pressed.
     pub confirmed: bool,
 }
@@ -35,13 +43,17 @@ impl Approval {
             policy,
             jobs,
             hosts: BTreeMap::new(),
-            armed: false,
+            armed: None,
             confirmed: false,
         }
     }
 
-    /// Prepare ended for `name`: its default checkbox and action (spec 15.4).
+    /// Prepare ended for `name`: its default checkbox and action (spec 15.4). Each host's
+    /// prepare ends once, so a second result is ignored rather than resetting the choice.
     pub fn prepared(&mut self, name: String, impact: Impact) {
+        if self.hosts.contains_key(&name) {
+            return;
+        }
         let action = impact.actions().first().copied();
         let host = Host {
             impact,
@@ -193,7 +205,7 @@ pub fn activation(host: Option<&Host>) -> Node {
         return node(header, Vec::new());
     };
     header.push(class(host.impact.class()));
-    let mut labelled: Vec<(&str, Vec<Span>)> = Vec::new();
+    let mut labelled: Vec<(String, Vec<Span>)> = Vec::new();
     match &host.impact {
         Impact::Prepared(p) => {
             if let Some(action) = host.action {
@@ -201,21 +213,25 @@ pub fn activation(host: Option<&Host>) -> Node {
                 if !host.checked {
                     spans.push(span(", unchecked", DIM));
                 }
-                labelled.push(("action", spans));
+                labelled.push(("action".into(), spans));
             }
             if !p.reboot.is_empty() {
-                labelled.push(("reasons", vec![plain(reasons(&p.reboot))]));
+                labelled.push(("reasons".into(), vec![plain(reasons(&p.reboot))]));
             }
-            labelled.extend(unit_lists(p));
+            labelled.extend(unit_lists(p).into_iter().map(|(v, s)| (v.into(), s)));
             for fact in &p.facts {
                 for (i, line) in fact.text.lines().enumerate() {
-                    let label = if i == 0 { fact.hook.as_str() } else { "" };
+                    let label = if i == 0 {
+                        view::escape(&fact.hook)
+                    } else {
+                        String::new()
+                    };
                     labelled.push((label, vec![plain(line)]));
                 }
             }
         }
         Impact::Offline(error) | Impact::PrepareFailed(error) => {
-            labelled.extend(error.lines().map(|l| ("", vec![span(l, RED)])));
+            labelled.extend(error.lines().map(|l| (String::new(), vec![span(l, RED)])));
         }
         Impact::Unchanged | Impact::Unsupported(_) => {}
     }
@@ -223,12 +239,15 @@ pub fn activation(host: Option<&Host>) -> Node {
     let rows = labelled
         .into_iter()
         .map(|(label, spans)| {
-            let text = if width == 0 {
-                String::new()
-            } else {
-                format!("{label}{:pad$}  ", "", pad = width - label.width())
-            };
-            let mut row = vec![plain(text)];
+            // Labels are escaped already: measured as shown.
+            let mut row = Vec::new();
+            if width > 0 {
+                let pad = width - label.width();
+                row.push(Span {
+                    text: format!("{label}{:pad$}  ", ""),
+                    style: PLAIN,
+                });
+            }
             row.extend(spans);
             Node {
                 indent: 2,

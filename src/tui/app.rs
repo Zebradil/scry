@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
@@ -190,8 +191,12 @@ impl App {
         self.settle();
     }
 
-    /// Prepare ended for a configuration: its checkbox, impact and Activation block show.
+    /// Prepare ended for a configuration: its checkbox, impact and Activation block show once
+    /// its review is in too. A name not selected is ignored.
     pub fn prepared(&mut self, name: String, impact: Impact) {
+        if !self.names.contains(&name) {
+            return;
+        }
         self.keeping_cursor(|app| {
             if let Some(approval) = &mut app.approval {
                 approval.prepared(name, impact);
@@ -289,7 +294,8 @@ impl App {
                 String::new()
             },
             checkbox: match &self.approval {
-                Some(a) => approval::checkbox(a.host(name)),
+                Some(a) if self.configuration(i).is_some() => approval::checkbox(a.host(name)),
+                Some(_) => blank,
                 None => "",
             },
             name: view::escape(name),
@@ -355,7 +361,9 @@ impl App {
             .unwrap_or(0);
         // Borders, `> 1 `, the checkbox and name, two spaces, the status.
         let wanted = 2 + 4 + name + 2 + status;
-        let list_width = wanted.min(usize::from(width) / 3);
+        // Apply mode's impact column needs more room (ADR 0140).
+        let share = if self.approval.is_some() { 2 } else { 3 };
+        let list_width = wanted.min(usize::from(width) / share);
         let list_width = u16::try_from(list_width).unwrap_or(width);
         let main = height.saturating_sub(1);
         Areas {
@@ -511,12 +519,20 @@ impl App {
             self.quit = true;
             return;
         }
-        // While armed, `a` confirms and any other key only cancels.
-        if let Some(approval) = self.approval.as_mut().filter(|a| a.armed) {
-            approval.armed = false;
+        // While armed, `a` confirms and any other key only cancels. An `a` soon after the
+        // previous one re-arms instead, so a held or pasted `a` never confirms (ADR 0140).
+        if let Some(approval) = &mut self.approval
+            && let Some(at) = approval.armed
+        {
+            approval.armed = None;
             if key.code == KeyCode::Char('a') && !ctrl && !key.alt {
-                approval.confirmed = true;
-                self.quit = true;
+                if at.elapsed() < approval::CONFIRM_DELAY {
+                    approval.armed = Some(Instant::now());
+                    self.notice = Some(approval::ARMED.into());
+                } else {
+                    approval.confirmed = true;
+                    self.quit = true;
+                }
             }
             return;
         }
@@ -777,11 +793,11 @@ impl App {
         }
     }
 
-    /// The configuration name of the selected entry; `None` on All.
+    /// The configuration name of the selected entry once its review is in; `None` on All.
     fn selected_name(&self) -> Option<String> {
         match self.entry(self.selected) {
             Entry::All => None,
-            Entry::Configuration(i) => self.names.get(i).cloned(),
+            Entry::Configuration(i) => Some(self.configuration(i)?.name.clone()),
         }
     }
 
@@ -811,16 +827,18 @@ impl App {
     /// `a`: arm, then confirm with a second `a`; only once every configuration's prepare has
     /// ended, and with a host checked (spec 15.7).
     fn arm(&mut self) {
+        let reviewed = (0..self.names.len()).all(|i| self.configuration(i).is_some());
         let Some(approval) = &mut self.approval else {
             return;
         };
-        if self.names.iter().any(|n| approval.host(n).is_none()) {
+        if !reviewed || self.names.iter().any(|n| approval.host(n).is_none()) {
             self.notice = Some("still preparing".into());
         } else if approval.chosen().is_empty() {
             self.notice = Some("nothing to apply".into());
         } else {
-            approval.armed = true;
-            self.notice = Some("press a again to apply, any other key cancels".into());
+            // Only the apply mode reaches the clock, which the browser build lacks.
+            approval.armed = Some(Instant::now());
+            self.notice = Some(approval::ARMED.into());
         }
     }
 

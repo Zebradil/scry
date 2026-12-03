@@ -4,6 +4,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -1464,6 +1465,10 @@ fn a_waits_for_every_prepare_then_needs_a_second_a() {
     );
     assert_eq!(app.notice, None);
     press(&mut app, "aa");
+    assert!(!app.quit, "an `a` right after the arming one re-arms");
+    assert_eq!(app.notice.as_deref(), Some(approval::ARMED));
+    backdate_arm(&mut app);
+    press(&mut app, "a");
     assert!(app.quit);
     let approval = app.approval.as_ref().unwrap();
     assert!(approval.confirmed);
@@ -1508,4 +1513,192 @@ fn screen_apply_approval() {
     let mut app = rollout(true);
     select(&mut app, "web-a");
     assert_snapshot!(screen(&mut app, 120, 16));
+}
+
+/// As if the arming `a` came long enough ago for a deliberate second press.
+fn backdate_arm(app: &mut App) {
+    let approval = app.approval.as_mut().unwrap();
+    assert!(approval.armed.is_some(), "armed");
+    approval.armed = Instant::now().checked_sub(approval::CONFIRM_DELAY);
+}
+
+#[test]
+fn a_needs_every_review_as_well_as_every_prepare() {
+    let names = ["web-a", "web-b"].map(String::from).to_vec();
+    let mut app = App::new(Mode::Deployed, names, Options::default());
+    app.approval = Some(Approval::new(Policy::default(), NonZeroUsize::MIN));
+    app.arrive(web_a());
+    app.prepared("web-a".into(), Impact::Prepared(Box::new(prepared(vec![]))));
+    // The run's loop can drain a prepare result before the review it follows.
+    app.prepared("web-b".into(), Impact::Prepared(Box::new(prepared(vec![]))));
+    assert_eq!(apply_statuses(&app)[2], "2     web-b fetching…");
+    press(&mut app, "2 o");
+    assert_eq!(app.notice, None, "nothing to cycle before the review");
+    press(&mut app, "a");
+    assert_eq!(app.notice.as_deref(), Some("still preparing"));
+    app.arrive(web_b());
+    assert_eq!(apply_statuses(&app)[2], "2 [x] web-b config only");
+    press(&mut app, "a");
+    assert_eq!(app.notice.as_deref(), Some(approval::ARMED));
+}
+
+#[test]
+fn stray_and_repeated_prepare_results_change_nothing() {
+    let mut app = rollout(true);
+    let before = summary(&app);
+    app.prepared("ghost-a".into(), impacts().remove(0).1);
+    assert_eq!(summary(&app), before, "a name not selected");
+    assert!(!apply_statuses(&app).iter().any(|r| r.contains("ghost-a")));
+    select(&mut app, "web-a");
+    press(&mut app, " ");
+    press(&mut app, "a");
+    app.prepared("web-a".into(), Impact::Prepared(Box::new(prepared(vec![]))));
+    assert!(apply_statuses(&app)[5].starts_with("5 [ ] web-a restarts"));
+    backdate_arm(&mut app);
+    press(&mut app, "a");
+    let chosen = app.approval.as_ref().unwrap().chosen();
+    assert!(!chosen.iter().any(|(n, _)| n == "web-a"), "{chosen:?}");
+}
+
+#[test]
+fn ctrl_c_while_armed_quits_without_confirming() {
+    let mut app = rollout(true);
+    press(&mut app, "a");
+    ctrl(&mut app, 'c');
+    assert!(app.quit);
+    assert!(!app.approval.as_ref().unwrap().confirmed);
+}
+
+#[test]
+fn activation_block_of_each_class() {
+    let mut units = prepared(vec![]);
+    units.units.systemd_restart = true;
+    units.units.reload = vec!["sshd.service".into()];
+    units.units.start = vec!["dbus.service".into()];
+    units.critical = vec![
+        "systemd".into(),
+        "sshd.service".into(),
+        "dbus.service".into(),
+    ];
+    let mut local = prepared(vec![RebootReason::Kernel]);
+    local.pending = true;
+    local.local = true;
+    let hosts = [
+        (
+            "db-a",
+            Impact::Offline("ssh root@db-a: connection refused".into()),
+        ),
+        (
+            "fail-a",
+            Impact::PrepareFailed("`nix` failed (exit 1): copy\nsecond line".into()),
+        ),
+        (
+            "inhibit-a",
+            Impact::Prepared(Box::new(prepared(vec![
+                RebootReason::SwitchInhibitor("dbus".into()),
+                RebootReason::InitInterface,
+            ]))),
+        ),
+        ("local", Impact::Prepared(Box::new(local))),
+        ("mac-a", Impact::Unsupported(ClosureKind::NixDarwin)),
+        ("units-a", Impact::Prepared(Box::new(units))),
+    ];
+    let names: Vec<String> = hosts.iter().map(|(n, _)| n.to_string()).collect();
+    let mut app = App::new(Mode::Deployed, names, Options::default());
+    app.approval = Some(Approval::new(Policy::default(), NonZeroUsize::MIN));
+    for (name, impact) in hosts {
+        let c = match name {
+            "db-a" => db_a(),
+            name => Configuration {
+                name: name.into(),
+                ..web_b()
+            },
+        };
+        app.arrive(c);
+        app.prepared(name.into(), impact);
+    }
+    let activation = |app: &mut App, name: &str| {
+        select(app, name);
+        let rows = app.rows();
+        let at = rows
+            .iter()
+            .position(|r| r.text().starts_with("Activation"))
+            .unwrap();
+        let end = rows[at + 1..]
+            .iter()
+            .position(|r| !r.text().starts_with("  "))
+            .map_or(rows.len(), |n| at + 1 + n);
+        rows[at..end].iter().map(|r| r.text()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        activation(&mut app, "db-a"),
+        ["Activation  offline", "  ssh root@db-a: connection refused"]
+    );
+    assert_eq!(
+        activation(&mut app, "fail-a"),
+        [
+            "Activation  prepare failed",
+            "  `nix` failed (exit 1): copy",
+            "  second line"
+        ]
+    );
+    assert_eq!(
+        activation(&mut app, "inhibit-a"),
+        [
+            "Activation  reboot",
+            "  action   reboot",
+            "  reasons  switch-inhibitors (dbus), init-interface-version",
+        ]
+    );
+    press(&mut app, "o");
+    assert_eq!(app.notice.as_deref(), Some("inhibit-a: boot"), "no switch");
+    press(&mut app, "o");
+    assert_eq!(app.notice.as_deref(), Some("inhibit-a: reboot"));
+    assert_eq!(
+        activation(&mut app, "local"),
+        ["Activation  reboot pending", "  reasons  kernel"]
+    );
+    assert_eq!(
+        activation(&mut app, "mac-a"),
+        ["Activation  apply unsupported"]
+    );
+    assert_eq!(
+        activation(&mut app, "units-a"),
+        [
+            "Activation  restarts",
+            "  action   switch",
+            "  restart  systemd",
+            "  reload   sshd.service",
+            "  start    dbus.service",
+        ]
+    );
+    let rows = app.rows();
+    let red = |text: &str| {
+        rows.iter()
+            .flat_map(|r| r.spans.iter())
+            .find(|s| s.text == text)
+            .unwrap()
+            .style
+            .color
+            == Some(Color::Red)
+    };
+    assert!(red("systemd"), "a systemd restart is critical");
+    assert!(
+        !red("sshd.service") && !red("dbus.service"),
+        "reload, start"
+    );
+    let list = apply_statuses(&app);
+    for (row, name) in [(1, "db-a"), (2, "fail-a"), (4, "local"), (5, "mac-a")] {
+        assert!(
+            list[row].starts_with(&format!("{row}     {name}")),
+            "{list:?}"
+        );
+    }
+    assert_eq!(
+        list[6],
+        "6 [x] units-a restarts           3 units (systemd, sshd.service, dbus.service)"
+    );
+    // The filter keeps the block's rows, as every text row.
+    press(&mut app, "/nothing-matches\n");
+    assert_eq!(activation(&mut app, "units-a").len(), 5);
 }
