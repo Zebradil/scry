@@ -208,8 +208,8 @@ impl Schedule {
         started
     }
 
-    /// Records that a started host ended. For [`Outcome::Failed`], returns the hosts it blocks,
-    /// sorted: the members of its group not yet started, and every host not yet started that
+    /// Records that a host returned by [`Self::start`] ended; each such host ends once, and any
+    /// other call panics. Unless it was verified, returns the hosts it blocks, sorted: the members of its group not yet started, and every host not yet started that
     /// waits for it or for a host it blocks (spec 15.9).
     pub fn end(&mut self, host: &str, outcome: &Outcome) -> Vec<String> {
         let i = self
@@ -226,7 +226,7 @@ impl Schedule {
             Some(g) => self.groups[g].running -= 1,
             None => self.ungrouped_running -= 1,
         }
-        if !matches!(outcome, Outcome::Failed(_)) {
+        if *outcome == Outcome::Verified {
             return Vec::new();
         }
         let mut blocked = Vec::new();
@@ -450,6 +450,15 @@ mod tests {
         assert_eq!(s.start(), ["cache-a"]);
         s.end("cache-a", &Verified);
         s.end("mail-a", &Verified);
+        assert!(s.done());
+    }
+
+    #[test]
+    fn an_interrupted_host_blocks_what_waits_for_it() {
+        let p = policy(r#"{ "after": { "web-a": [ "db-a" ] } }"#);
+        let mut s = schedule(&p, &["db-a", "web-a"], 8);
+        assert_eq!(s.start(), ["db-a"]);
+        assert_eq!(s.end("db-a", &Outcome::Interrupted), ["web-a"]);
         assert!(s.done());
     }
 
