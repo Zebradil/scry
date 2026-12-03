@@ -92,10 +92,12 @@ impl Prepared {
     }
 
     pub fn actions(&self) -> Vec<Action> {
-        let inhibited = self
-            .reboot
-            .iter()
-            .any(|r| matches!(r, RebootReason::SwitchInhibitor(_)));
+        let inhibited = self.reboot.iter().any(|r| {
+            matches!(
+                r,
+                RebootReason::SwitchInhibitor(_) | RebootReason::InitInterface
+            )
+        });
         let order: &[Action] = if self.pending {
             &[Action::Reboot]
         } else if self.reboot.is_empty() {
@@ -142,6 +144,9 @@ pub enum RebootReason {
     KernelParams,
     /// The inhibitor key whose value changed.
     SwitchInhibitor(String),
+    /// `init-interface-version` differs: `switch-to-configuration` refuses `switch` and
+    /// `dry-activate` (exit 100), so prepare has no unit lists.
+    InitInterface,
 }
 
 /// A check hook's trimmed stdout (spec 15.3).

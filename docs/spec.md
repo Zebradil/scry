@@ -1135,9 +1135,12 @@ Steps for a `done` configuration, in order:
    `<toplevel>/bin/switch-to-configuration dry-activate` and reads: the link targets of `kernel`,
    `initrd`, `kernel-modules` and `systemd`, and the text of `kernel-params`, under
    `/run/booted-system` and under the new toplevel; `switch-inhibitors` under
-   `/run/current-system` and under the new toplevel (absent reads as `{}`); the boot ID
+   `/run/current-system` and under the new toplevel (absent reads as `{}`);
+   `init-interface-version` under `/run/current-system` and under the new toplevel; the boot ID
    (`/proc/sys/kernel/random/boot_id`); the failed units (`systemctl --failed --plain
-   --no-legend`, first column). `--timeout` bounds this step.
+   --no-legend`, first column). `--timeout` bounds this step. When the two
+   `init-interface-version` texts differ, `dry-activate` exits 100 before listing units; that
+   exit is not a failure, and the host has no unit lists.
 3. **Check hooks** of the host and its group, on this machine (15.6). Each one's stdout, trimmed,
    becomes a **fact** shown with the host, such as `3 builds running`. A failing check hook fails
    prepare for that host.
@@ -1178,6 +1181,8 @@ it.
   nixpkgs' own pre-switch check compares them. Comparing with the booted system catches a host that
   was switched but not rebooted before this change. A changed inhibitor makes
   `switch-to-configuration switch` refuse, so the action `switch` is not offered for that host.
+  A changed `init-interface-version` (`/run/current-system` against the new toplevel) is a reboot
+  reason too, and withholds `switch` the same way: `switch-to-configuration` refuses it.
 - **Reboot pending**: a host that already runs its new toplevel (switched outside scry, or with
   `switch` in an earlier run) but booted an older one. It offers only `reboot`, which skips the
   profile change and the switch (15.8).
