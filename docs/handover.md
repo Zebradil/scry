@@ -25,44 +25,12 @@ spec is [`spec.md`](spec.md).
   by the orchestrator in the milestone worktree) besides the Claude review subagent. Call the user
   only for real blockers. Opus; effort xhigh for M11, M12, M15, high otherwise. Committed records
   use generic host names. The fleet's `scryRollout` is a PR in znix, left open for the user.
-- Wave 1 (2026-12-03): M13 and M14 reviewed (Claude and Gemini), fixed and merged into the
-  integration branch; their worktrees are removed. znix PR #322 (`scryRollout`) is open for the
-  user. M11 merged after its fix round
-  (GC-root `path`-context hooks, `builtins.currentSystem` instead of `nix config show system`,
-  non-string hooks, narrower missing-attribute match, offender paths for bad numbers, build
-  stderr tail, tests). M12 (`.worktrees/wt-261203-184256-m12-prepare`): implemented; Claude
-  review pending at the usage-limit pause; Gemini's findings, not yet sent to an implementer:
-  1. medium: the inspection script uses `readlink` (outside 6.1/15.11's commands) with
-     `2>/dev/null`; without it every link section is empty and reboot reasons vanish. Use
-     `ls -ldn` parsed by `tree::parse_line`, or add `readlink` to 15.11 and fail when absent.
-  2. medium: `prepare.rs:175` skips the copy when `new.location == machine.location()`; a
-     remote host whose SSH alias is `local` matches a locally built side. Pass whether the new
-     side lives on the target instead of comparing strings.
-  3. medium: `systemctl --failed` errors are swallowed; prepare succeeds with no failed units.
-     Capture its status (like `fetch::SCRIPT`'s `::scry failed`) and fail prepare.
-  4. low: `sudo_refused` ignores the exit status; check `!output.success()`.
-  5. low: hooks inherit `SCRY_*` from scry's environment where 15.6 leaves them unset; remove
-     unused ones when spawning (needs an `env_remove` on `exec::Command`, or `env -u`).
-  6. low: untested: group-then-host check-hook fact order, `timeouts.hook` precedence, a
-     hanging pending-reboot read.
-  Claude's M12 review (done; probes in the session scratchpad `probes-M12-claude/`):
-  1. medium: init-interface change: `dry-activate` and `switch` exit 100 before any unit list
-     (nixpkgs `main.rs:1863-1878`), `boot` exits 0 first. Reading: a reboot reason, `switch`
-     withheld as for inhibitors; READ compares `init-interface-version` of
-     `/run/current-system` and the new toplevel, prepare accepts exit 100 when they differ.
-     Needs a `RebootReason` variant in `apply::types` (on the integration branch, between
-     waves) and a 15.3/15.4 amendment. The orchestrator takes this reading unless the user objects.
-  2. medium: same as Gemini 1 and 3: reads silence errors and record no status. Use
-     `::scry failed <prog> <status>` frames as `fetch::SCRIPT` does, `[ -L ]`/`[ -e ]` for absence,
-     and `fetch::split_failure`.
-  3. low: offline matched by error prefix; add a test from a fake 255 through to `Offline`.
-  4. low: `hook.rs:101-110`: a failing hook with no output prints nothing after the colon;
-     fall back to `no output`.
-  5. low: hook-timeout merge order untested (paused-clock test, group and host timeouts).
-  6. low, plausible: sudo-rs refusal wording unverified (check in M18).
-  7. low, plausible: `ssh-ng://::1` needs brackets for IPv6 targets.
-  Shared helper before M15: move `impact::group` and the timeout merge (`prepare.rs:212-221`)
-  into `apply::policy` as `group_of`, `host_timeouts`, `host_hooks`, once M11 is merged.
+- Wave 1 done (2026-12-03): M11–M14 each reviewed by Claude and Gemini, fixed, and merged into
+  the integration branch. M12 added `exec::Command::env_remove` (hooks drop inherited `SCRY_*`),
+  `RebootReason::InitInterface` (spec 15.3/15.4 amended), and per-host policy helpers in
+  `apply::policy` (`group_of`, `host_timeouts`, `host_hooks`, `host_critical_units`) for M15.
+  znix PR #322 (`scryRollout`) is open for the user.
+- Wave 2 (M15, M16) started 2026-12-03 23:40, each in a worktree from the integration branch.
 - Review runner: `cursor-review.sh <worktree> <milestone> "<sections>" <base>` in the session
   scratchpad wraps cursor-agent with the review brief; if the scratchpad is gone, rebuild it from
   the review steps below plus the model flag above.
