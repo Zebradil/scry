@@ -50,7 +50,7 @@ pub struct Schedule {
     groups: Vec<GroupRun>,
     jobs: usize,
     ungrouped_running: usize,
-    /// Start priority: topological order, stable-sorted by level.
+    /// Start priority: by level, then name; a group member always after the one before it.
     order: Vec<usize>,
 }
 
@@ -152,20 +152,22 @@ impl Schedule {
                 indegree[j] += 1;
             }
         }
-        let mut ready: BTreeSet<usize> = (0..hosts.len()).filter(|&i| indegree[i] == 0).collect();
+        // A host is ready once its predecessors are popped, so its level is final; edge weights
+        // are never negative, so levels pop in rising order, names breaking ties.
+        let mut ready: BTreeSet<(usize, usize)> =
+            (0..hosts.len()).filter(|&i| indegree[i] == 0).map(|i| (0, i)).collect();
         let mut order = Vec::with_capacity(hosts.len());
-        while let Some(i) = ready.pop_first() {
+        while let Some((_, i)) = ready.pop_first() {
             order.push(i);
             for &(j, weight) in &out[i] {
                 hosts[j].level = hosts[j].level.max(hosts[i].level + weight);
                 indegree[j] -= 1;
                 if indegree[j] == 0 {
-                    ready.insert(j);
+                    ready.insert((hosts[j].level, j));
                 }
             }
         }
         debug_assert_eq!(order.len(), hosts.len(), "cycle in the start graph");
-        order.sort_by_key(|&i| hosts[i].level);
 
         Self {
             hosts,
@@ -371,6 +373,20 @@ mod tests {
         let p = policy(r#"{ "groups": { "nodes": { "members": [ "node-a", "node-b" ] } } }"#);
         let mut s = schedule(&p, &["node-a", "node-b", "web-a", "web-b"], 1);
         assert_eq!(s.start(), ["node-a", "web-a"]);
+    }
+
+    #[test]
+    fn ready_hosts_start_by_level_then_name() {
+        let p = policy(
+            r#"{ "groups": { "dbs": { "members": [ "c-db", "z-db" ], "concurrency": 2 } },
+                 "after": { "a-web": [ "z-db" ], "b-web": [ "c-db" ] } }"#,
+        );
+        let mut s = schedule(&p, &["a-web", "b-web", "c-db", "d-busy", "z-db"], 1);
+        assert_eq!(s.start(), ["c-db", "d-busy", "z-db"]);
+        for h in ["c-db", "z-db", "d-busy"] {
+            s.end(h, &Verified);
+        }
+        assert_eq!(s.start(), ["a-web"]);
     }
 
     #[test]
