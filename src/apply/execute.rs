@@ -157,7 +157,7 @@ impl Run<'_> {
 
     /// Runs the run-level hooks of `phase` in order. `pre` stops at the first failure and
     /// returns its name, and after a Ctrl-C starts no further hook; `post` hooks all run, since
-    /// they clean up.
+    /// they clean up, until a second Ctrl-C.
     async fn run_hooks(
         &mut self,
         phase: Phase,
@@ -170,6 +170,10 @@ impl Run<'_> {
         };
         let timeout = seconds(ctx.policy.timeouts.hook.or(Timeouts::DEFAULT.hook));
         for hook in hooks {
+            self.drain();
+            if self.ctrl_c >= 2 {
+                return Err(Stopped);
+            }
             if phase == Phase::Pre && self.ctrl_c > 0 {
                 break;
             }
@@ -217,10 +221,7 @@ impl Run<'_> {
         let ctx = self.ctx;
         let mut running: Vec<(String, BoxFuture<'_, Outcome>)> = Vec::new();
         loop {
-            // A Ctrl-C may have come while a host ended in the same poll.
-            while self.interrupts.try_recv().is_ok() {
-                self.interrupt();
-            }
+            self.drain();
             if self.ctrl_c >= 2 {
                 return Err(Stopped);
             }
@@ -272,6 +273,14 @@ impl Run<'_> {
             }
         }
         None
+    }
+
+    /// Counts the Ctrl-C that came while nothing listened, such as while a host or hook ended
+    /// in the same poll.
+    fn drain(&mut self) {
+        while self.interrupts.try_recv().is_ok() {
+            self.interrupt();
+        }
     }
 
     fn interrupt(&mut self) {

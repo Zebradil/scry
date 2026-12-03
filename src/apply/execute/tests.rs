@@ -195,7 +195,7 @@ fn answer(t: &mut Target, command: &Command) -> Output {
 }
 
 /// A seam for `targets`, hooks on this machine, and `ctrl_c` for the hooks `ctrl-c` (sends
-/// one, passes) and `hold` (sends one, never ends).
+/// one, passes), `ctrl-c-twice` (sends two, passes) and `hold` (sends one, never ends).
 fn seam(targets: Vec<(&str, Target)>, ctrl_c: mpsc::UnboundedSender<()>) -> Seam {
     let fleet: Fleet = Arc::new(Mutex::new(
         targets
@@ -234,6 +234,11 @@ fn seam(targets: Vec<(&str, Target)>, ctrl_c: mpsc::UnboundedSender<()>) -> Seam
             Some(match name {
                 "drain" => ok(format!("drained {}\n", var("SCRY_HOST"))),
                 "ctrl-c" => {
+                    ctrl_c.send(()).unwrap();
+                    ok("")
+                }
+                "ctrl-c-twice" => {
+                    ctrl_c.send(()).unwrap();
                     ctrl_c.send(()).unwrap();
                     ok("")
                 }
@@ -993,4 +998,49 @@ async fn ctrl_c_twice_stops_waiting() {
     // `lock` ran; `unlock` did not.
     assert_eq!(run_hook_events(&events).len(), 2);
     assert_eq!(events.last(), Some(&Event::Finished));
+}
+
+/// A Ctrl-C sent by a run-level hook that passes lands between two hooks.
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_between_run_level_hooks() {
+    let names = |events: &[Event]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::RunHook { phase, hook } => Some(format!("{} {hook}", phase.as_str())),
+                _ => None,
+            })
+            .collect()
+    };
+    // The first starts no further `pre` hook and no host; `post` hooks run.
+    let policy = Policy {
+        hooks: hooks(&["ctrl-c", "lock"], &["unlock"]),
+        ..Policy::default()
+    };
+    let (summary, events) = run(
+        vec![("web-a", Target::default())],
+        &policy,
+        &[chosen("web-a", Action::Switch)],
+        4,
+    )
+    .await;
+    assert_eq!(names(&events), ["pre ctrl-c", "post unlock"]);
+    assert_eq!(outcomes(&summary), [("web-a", Outcome::Interrupted)]);
+    assert!(summary.failed_hooks.is_empty());
+
+    // The second starts no further hook at all.
+    let policy = Policy {
+        hooks: hooks(&[], &["ctrl-c-twice", "unlock"]),
+        ..Policy::default()
+    };
+    let (summary, events) = run(
+        vec![("web-a", Target::default())],
+        &policy,
+        &[chosen("web-a", Action::Switch)],
+        4,
+    )
+    .await;
+    assert_eq!(names(&events), ["post ctrl-c-twice"]);
+    assert_eq!(outcomes(&summary), [("web-a", Outcome::Verified)]);
+    assert!(summary.failed_hooks.is_empty());
 }
