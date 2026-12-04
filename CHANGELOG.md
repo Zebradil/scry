@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0](https://github.com/Zebradil/scry/compare/v0.8.0...v0.9.0) (2026-12-04)
+
+### Apply mode
+
+Use `--apply` with `scry colmena` or `scry flake` to review and deploy NixOS changes
+from the same terminal session. Scry previews the impact on each host, including
+service restarts and required reboots. Choose which hosts to update, review the
+rollout order, and confirm before activation begins.
+
+A rollout policy can limit concurrency, order groups by dependency, and run
+hooks. Scry verifies each update and blocks dependent hosts if verification
+fails. See the [apply mode guide](README.md#apply-mode) for examples.
+
 ## [0.8.0](https://github.com/Zebradil/scry/compare/v0.7.0...v0.8.0) (2026-11-29)
 
 
