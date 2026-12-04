@@ -900,12 +900,23 @@ mod tests {
             host.file(&r(rel), data);
         }
         // An extended attribute makes macOS tar add a `._run` entry unless told not to.
-        if cfg!(target_os = "macos") {
-            let status = std::process::Command::new("/usr/bin/xattr")
-                .args(["-w", "user.scry", "x", &r("small/bin/run")])
-                .status()
-                .unwrap();
-            assert!(status.success());
+        // Through the system call: the Nix build sandbox on macOS refuses to run `/usr/bin/xattr`.
+        #[cfg(target_os = "macos")]
+        {
+            let path = std::ffi::CString::new(r("small/bin/run")).unwrap();
+            let value = b"x";
+            // SAFETY: both names are NUL-terminated and `value` lives through the call.
+            let rc = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"user.scry".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
         }
         let links = [
             ("top/etc", r("etc/etc")),
