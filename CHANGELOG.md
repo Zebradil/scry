@@ -2,74 +2,16 @@
 
 ## [0.9.0](https://github.com/Zebradil/scry/compare/v0.8.0...v0.9.0) (2026-12-04)
 
+### Apply mode
 
-### Features
+Use `--apply` with `scry colmena` or `scry flake` to review and deploy NixOS changes
+from the same terminal session. Scry previews the impact on each host, including
+service restarts and required reboots. Choose which hosts to update, review the
+rollout order, and confirm before activation begins.
 
-* **apply:** a changed init interface is a reboot reason that withholds switch ([ee5c865](https://github.com/Zebradil/scry/commit/ee5c865e27deaa5e92ebd1115995598e2c538c8f))
-* **apply:** execute and verify chosen hosts on the scheduler ([e92cd8c](https://github.com/Zebradil/scry/commit/e92cd8c3c6e5382538a3a42ae5f466a1368ad7b5))
-* **apply:** prepare hosts: copy, root inspection, check hooks ([52d351d](https://github.com/Zebradil/scry/commit/52d351d65e558b329726c9211fa36293244ede23))
-* **apply:** progress log and bars from executor events (M14) ([8231414](https://github.com/Zebradil/scry/commit/8231414b7874e0872f18b53ae7d901a41e1717c4))
-* **apply:** read dry-activate and classify impact ([3c97f8f](https://github.com/Zebradil/scry/commit/3c97f8f667c318d7c63b0ef0e052b7b31e36a85b))
-* **apply:** read, validate and build the rollout policy (M11) ([4b91769](https://github.com/Zebradil/scry/commit/4b9176963d1a7a423659c1d99cefdf8f1d2fe3ac))
-* **apply:** run hooks with their environment and timeout ([d62385f](https://github.com/Zebradil/scry/commit/d62385f4a27ec9260967c4edf7f659f8daae21f2))
-* **apply:** schedule chosen hosts and preview their order ([02f018b](https://github.com/Zebradil/scry/commit/02f018b565c1324f317a266e49c987cb40c4cfba))
-* **apply:** wire --apply into the run: policy, prepare, approval, execution ([04d4f38](https://github.com/Zebradil/scry/commit/04d4f38a9299d916f141df044f0bc108bf24f04c))
-* **tui:** approval state, columns and keys for apply mode ([94562a1](https://github.com/Zebradil/scry/commit/94562a104c96425b32aba51a20deb524aada8b91))
-
-
-### Fixes
-
-* **apply:** a failed hook quotes its last line ([35af6b5](https://github.com/Zebradil/scry/commit/35af6b5b505fb4a1c00e459f2a55564adf96e663))
-* **apply:** bars only on a drawable terminal, only for running hosts ([55c7593](https://github.com/Zebradil/scry/commit/55c759371286b61fd11ccb616c1c91d016d83fca))
-* **apply:** block dependents of any host not verified ([84520c9](https://github.com/Zebradil/scry/commit/84520c9b7440acb4af7e0352386255c4d76dff1c))
-* **apply:** count Ctrl-C between run-level hooks ([b4f9aee](https://github.com/Zebradil/scry/commit/b4f9aeef84f150e5ca3c5991276784cc95d49d00))
-* **apply:** decide the copy by machine and bracket IPv6 store URLs ([69b4c95](https://github.com/Zebradil/scry/commit/69b4c951d7e480d0696db5d8f2f8e26f97ba83f3))
-* **apply:** frame failed reads and accept a new init interface ([d0b6725](https://github.com/Zebradil/scry/commit/d0b6725d1d25515158cf767f2eaef15a3885da54))
-* **apply:** harden activation, reboot and verification after review ([33819e7](https://github.com/Zebradil/scry/commit/33819e77ca94ddb8d897b98ff6eea2f3d309c03f))
-* **apply:** harden the policy reader after review ([95d7c14](https://github.com/Zebradil/scry/commit/95d7c14c639d884833944b8a180270a5cb59d691))
-* **apply:** order preview lanes by the first host shown ([a4c3c1d](https://github.com/Zebradil/scry/commit/a4c3c1df4ed68c2a3b2e810f3726760baeca79ef))
-* **apply:** read the policy after selection, refuse shared names, no permit for final impacts ([9516745](https://github.com/Zebradil/scry/commit/9516745959b6d983fc574ab46d4fb6fb7ed420e8))
-* **apply:** require a failed exit for sudo's refusal, name silent hook failures ([40d6b60](https://github.com/Zebradil/scry/commit/40d6b60ff16bdf1d18663ce49bfd8f435c20c792))
-* **apply:** skip the empty summary, check localtime_r ([f0578f4](https://github.com/Zebradil/scry/commit/f0578f4a144e946aeb615676ba0e16bd9cbd9cbb))
-* **apply:** start ready hosts by level, then name ([8f929b7](https://github.com/Zebradil/scry/commit/8f929b7d99655e933c2cf10633d038207ebfc41a))
-* **apply:** unset hook variables a context leaves unset ([4208c19](https://github.com/Zebradil/scry/commit/4208c19e4e54a9556a5896da58698d9a205f2279))
-* **tui:** harden the approval confirm and prepare results ([a9848d0](https://github.com/Zebradil/scry/commit/a9848d0a77d71be45f8ea1ceb2bcebe7c8e9f9d6))
-
-
-### Documentation
-
-* **adr:** record prepare and impact readings (0100) ([2942a75](https://github.com/Zebradil/scry/commit/2942a752cb20b14097a737730744f29f777d378d))
-* **adr:** record the executor's readings of the spec (0130) ([be11902](https://github.com/Zebradil/scry/commit/be119025b604fe366e333c9216a1ca98140e30e8))
-* **adr:** record the policy reader's readings of spec 15.5 ([77efb3f](https://github.com/Zebradil/scry/commit/77efb3fb3115d6fee29835d23963ca6413e8c8e6))
-* **adr:** record the scheduler's readings of the spec ([5bd5000](https://github.com/Zebradil/scry/commit/5bd5000533ad0239ea31b40bd6e0d72d73ea614c))
-* **adr:** reflow the preview order reading ([c957508](https://github.com/Zebradil/scry/commit/c9575083b84f4f8cd6e4d8439a44327f362b851a))
-* **adr:** TUI approval readings (0140) ([926d0b3](https://github.com/Zebradil/scry/commit/926d0b3ce9dbda347aa9ddc4d0bbc0360a191fdf))
-* **adr:** update prepare readings for the review fixes (0100) ([e391e43](https://github.com/Zebradil/scry/commit/e391e43619974b5976aae56ec188167e6ceeaa8e))
-* **adr:** update the executor readings for the review fixes (0130) ([2fb80c0](https://github.com/Zebradil/scry/commit/2fb80c06b05161f3720b96013f92e0f6696889a7))
-* apply acceptance on a real fleet (M18) ([75f5fa8](https://github.com/Zebradil/scry/commit/75f5fa8d594f7941f1660c5b986a40a4fb2cb12b))
-* **apply:** interrupted also covers hosts never started after Ctrl-C ([b651eaa](https://github.com/Zebradil/scry/commit/b651eaa03a130f4cc63d2d333ec604cb819c10e1))
-* **apply:** lanes follow the start graph; apply kickoff answers in handover ([50c0824](https://github.com/Zebradil/scry/commit/50c0824e54c3d303cbce6db978ea0d0605f7a7a3))
-* **apply:** only a group with concurrency 1 renders as a sequence ([117eee0](https://github.com/Zebradil/scry/commit/117eee084b3f5645ea42a6ccf05b9615ccb39f1f))
-* **apply:** README apply mode, wiring readings (0150), architecture, CLI reference ([eb2ecbd](https://github.com/Zebradil/scry/commit/eb2ecbdb4f07f09a732dbbfe8695bd52ff78dc98))
-* **apply:** wiring readings after review, --jobs help, architecture wording ([cd125ac](https://github.com/Zebradil/scry/commit/cd125ac6a7533c3b917d9cbae377f3fe465aa7c9))
-* approval readings for the confirm and list width (0140, spec 15.7) ([27355af](https://github.com/Zebradil/scry/commit/27355af62518ddb404ebcd3f24b1789c8fbf7a70))
-* M11 merged ([da821d0](https://github.com/Zebradil/scry/commit/da821d076c0db59dcdcdbb7dd1d33d2e96b14107))
-* M12 review findings in the hand-over ([c7b6ede](https://github.com/Zebradil/scry/commit/c7b6edec6d55fc521db99bb5b7a939cb34d92c0b))
-* M15 done ([c215e71](https://github.com/Zebradil/scry/commit/c215e710c6f916f21c1c70cbc8b090719209a72f))
-* M16 done ([53e0a58](https://github.com/Zebradil/scry/commit/53e0a584359e0fe78224aa77b74cb6bc22dbe866))
-* M17 done; M18 next ([090095a](https://github.com/Zebradil/scry/commit/090095acac837513a23e89f0055e9e9ccfbc9d07))
-* progress colour follows 4.6 for stderr; bar readings ([bc201f2](https://github.com/Zebradil/scry/commit/bc201f2fe01f669d4425ca5d34a340c3b651f9af))
-* specify apply mode and its shared types (M10) ([#72](https://github.com/Zebradil/scry/issues/72)) ([a32a4bb](https://github.com/Zebradil/scry/commit/a32a4bb426641a7921a6f585d963703be7ec15ca))
-* **spec:** root plain-path hooks and read the system portably (15.5) ([12c7ae7](https://github.com/Zebradil/scry/commit/12c7ae771dc0642e48cd6c707fd375f70df1e995))
-* wave 1 done ([3425e75](https://github.com/Zebradil/scry/commit/3425e752428e3adf6aa012375178a8cb268d3a56))
-* wave 1 state at the usage-limit pause ([3d82594](https://github.com/Zebradil/scry/commit/3d825944ce1b4aa4d96feae404d6d701bae2a607))
-* wave 2 done, M17 in review ([9ce1c29](https://github.com/Zebradil/scry/commit/9ce1c2978f210d2fdb4f72da85790c02ea0a164f))
-
-
-### Refactoring
-
-* **apply:** merge per-host policy in apply::policy ([4176dfb](https://github.com/Zebradil/scry/commit/4176dfb37d59e42cd8757838dec7b9cf456711fb))
-* **apply:** take --jobs as NonZeroUsize and expose the plan order ([9ec4e70](https://github.com/Zebradil/scry/commit/9ec4e704a1d0ebb435f9b4113bdcff70fa30c966))
+A rollout policy can limit concurrency, order groups by dependency, and run
+hooks. Scry verifies each update and blocks dependent hosts if verification
+fails. See the [apply mode guide](README.md#apply-mode) for examples.
 
 ## [0.8.0](https://github.com/Zebradil/scry/compare/v0.7.0...v0.8.0) (2026-11-29)
 
