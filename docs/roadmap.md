@@ -38,7 +38,7 @@ that is not done.
 | M15 | Executor and verification: per-host procedure, `systemd-run`, reboot wait and reconnect, verification, Ctrl-C semantics, on the M13 scheduler; stateful fake-seam scenarios | 15.8–15.11 | M12, M13 | done |
 | M16 | TUI approval: checkbox and impact columns, Activation block, `o` actions, order preview line, armed `a` | 15.7 | M12, M13 | done |
 | M17 | Wiring: `--apply` flag and its conflicts, run flow, exit codes, fixture apply scenarios, completions, README | 15.1, 15.2, 15.10, 11 | M11, M14–M16 | done |
-| M18 | Acceptance on a real fleet, staged; recorded as an ADR with generic names | 11.1 check 11 | all, plus the fleet's policy | |
+| M18 | Acceptance on a real fleet, staged; recorded as an ADR with generic names | 11.1 check 11 | all, plus the fleet's policy | done |
 
 Apply mode runs in waves: M11–M14 in parallel (the fleet's policy output is written alongside,
 outside this repository), then M15 and M16, then M17, then M18 with the user present. Each
