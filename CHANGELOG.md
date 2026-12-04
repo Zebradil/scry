@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/Zebradil/scry/compare/v0.9.0...v0.9.1) (2026-12-04)
+
+
+### Fixes
+
+* **test:** set the fixture xattr without /usr/bin/xattr ([dc9876d](https://github.com/Zebradil/scry/commit/dc9876dc74b67ae06a3186c916b4e4a9f49c02b2))
+
 ## [0.9.0](https://github.com/Zebradil/scry/compare/v0.8.0...v0.9.0) (2026-12-04)
 
 ### Apply mode
