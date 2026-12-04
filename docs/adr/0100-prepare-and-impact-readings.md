@@ -72,8 +72,9 @@ every local command does (ADR 0011).
 - **Facts**: a check hook whose trimmed stdout is empty gives no fact; it passed, and an empty
   fact says nothing. During prepare the TUI owns the terminal, so a check hook's output lines
   go nowhere but into its fact.
-- **A failed hook's line**: the first line of stderr worth showing, as spec 9 picks it, or of
-  stdout when stderr is empty, since a hook may explain itself on stdout only:
+- **A failed hook's line**: the last non-empty line of stderr, or of stdout when stderr is
+  empty, since a hook may explain itself on stdout only. A script states its failure last;
+  earlier lines are progress and tool warnings (ADR 0160: `kubectl`'s warnings came first):
   `` `idle` failed (exit 1): 3 builds running ``; `no output` when both are empty.
 - **Hook environment**: every variable of 15.6 is removed from the hook's environment before
   its context's are added (`exec::Command::env_remove`), so a variable 15.6 leaves unset is not

@@ -118,7 +118,14 @@ pub async fn run(
     } else {
         &output.stderr
     };
-    let line = crate::fetch::first_line(&String::from_utf8_lossy(text));
+    // A script says why it fails last; earlier lines are progress and tool warnings.
+    let text = String::from_utf8_lossy(text);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_owned();
     Err(ExecError::Failed {
         program: name.to_owned(),
         code: output.code,
@@ -286,11 +293,21 @@ mod tests {
                 output.stdout = b"3 builds running\n".to_vec();
                 output
             })
-            .on(Machine::Local, "/hooks/bin/mute", &[], exit(1, "\n"));
+            .on(Machine::Local, "/hooks/bin/mute", &[], exit(1, "\n"))
+            .on(
+                Machine::Local,
+                "/hooks/bin/ready",
+                &[],
+                exit(1, "E1204 warning: API group list\nconnection refused\n\n"),
+            );
         for (exe, error) in [
             (
                 "/hooks/bin/drain",
                 "`drain` failed (exit 3): cannot drain node-a",
+            ),
+            (
+                "/hooks/bin/ready",
+                "`ready` failed (exit 1): connection refused",
             ),
             (
                 "/hooks/bin/idle",
