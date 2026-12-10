@@ -1,13 +1,31 @@
 ---
 title: Getting started
-description: First steps with scry.
+description: Build scry and review a synthetic Nix fleet without contacting a machine.
 ---
 
 <img src="../demo.gif" alt="scry on the fixture fleet: completing --on, browsing web-a, filtering to a followed store reference" />
 
-[Try the viewer in your browser](../demo/): scry's TUI compiled to WebAssembly, full screen, on the
-report of `SCRY_FIXTURE=1 scry colmena`, a synthetic fleet with no machine contacted.
+[Try the viewer in your browser](../demo/) to explore the same synthetic fleet in the TUI.
 
-:::note
-Placeholder: docs-write replaces this page.
-:::
+## 1. Build scry
+
+From a checkout of [scry](https://github.com/Zebradil/scry) with Nix installed, run:
+
+```sh
+nix develop -c cargo build --release
+```
+
+## 2. Compare the web configurations
+
+From the checkout, compare the fixture's working tree with its simulated `main` revision:
+
+```sh
+SCRY_FIXTURE=1 ./target/release/scry flake --on 'web-*' --base main --format text
+```
+
+The report starts with **Shared across configurations**, where one entry lists the
+OpenSSL upgrade for both `web-a` and `web-b`. The report also shows
+`web-c` as `not present at base`. Fixture mode runs without building a Nix
+configuration or contacting a machine.
+
+See the [`scry flake` reference](../reference/cli/scry-flake/) for selection and output options.
