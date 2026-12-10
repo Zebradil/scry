@@ -31,9 +31,10 @@ features:
     body:
       Compare against what each machine runs now, or against the same configuration built from a git revision without
       contacting any machine. # guessed: condensed from README "Two modes"
-  - title: Read-only
+  - title: Review before activation
     body:
-      Copies no closure, adds no GC root and activates nothing; the only write to a target is a requested colmena build. # guessed: condensed from README
+      Review mode leaves deployed configurations running as they are. Colmena can build on a target.
+      Use apply mode to prepare a rollout and approve activation in the TUI.
   - title: Shared changes once
     body: Changes that appear identically in several configurations are shown once, in a TUI, plain text or JSON. # guessed: merges README dedup and Output sections
 
