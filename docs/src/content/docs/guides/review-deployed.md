@@ -31,13 +31,16 @@ matches is an error.
 
 ## 2. Check targets and builds
 
-Colmena uses each node's deployment target. For a flake configuration, the
-default target comes from its name when it does not match this machine. Use
-`--target NAME=TARGET` to override that destination.
+Colmena uses each node's `deployment.targetUser` and `deployment.targetHost`.
+A null target host means the node is local. For a flake, scry selects this
+machine's configurations by default. When you select a remote configuration,
+scry uses its name as an SSH destination, including any matching SSH config.
+Use `--target NAME=TARGET` to override that destination.
 
 Use `--no-build` when the required toplevels already exist on their respective
 machines. Colmena normally honors each node's `deployment.buildOnTarget`.
-Its `--build-on-target` flag builds every selected node on its target.
+Its `--build-on-target` flag builds every selected node on its target and
+requires each selected node to have a target host.
 
 See the [Colmena reference](../../reference/cli/scry-colmena/) and
 [flake reference](../../reference/cli/scry-flake/).
