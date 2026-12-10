@@ -13,11 +13,17 @@ compares them without contacting fleet machines.
 
 :::caution[Unverified]
 A live build depends on your CI checkout and its Nix configuration.
-Run `scry flake --base main --format json --exit-code > report.json` for a flake,
-or use `scry colmena` with the same options for a Colmena hive.
 :::
 
-Try the command on the fixture first:
+Capture the exit status so a fail-fast shell can continue when scry finds changes:
+
+```sh
+status=0
+scry flake --base main --format json --exit-code > report.json || status=$?
+```
+
+For a Colmena hive, use `scry colmena` with the same options. Try the command
+on the fixture first:
 
 ```sh
 SCRY_FIXTURE=1 scry flake --base main --on 'web-*' --format json --exit-code > report.json
@@ -32,11 +38,10 @@ for changes reported once across configurations.
 | Status | Meaning with `--exit-code` |
 | --- | --- |
 | `0` | No changes |
-| `1` | Changes |
-| `2` | A configuration failed or the command was invalid |
+| `1` | Changes, including configurations absent at base |
+| `2` | A configuration failed, a fatal error ended the run, or the command was invalid |
 
-Capture the status before a fail-fast shell exits if your CI job needs to
-publish the report when it finds changes.
+A fatal or usage error can leave `report.json` empty.
 
 See the [flake reference](../../reference/cli/scry-flake/) and
 [Colmena reference](../../reference/cli/scry-colmena/).
