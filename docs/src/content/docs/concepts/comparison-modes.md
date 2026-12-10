@@ -10,7 +10,8 @@ location.
 
 | Source and mode | Old side | New side |
 | --- | --- | --- |
-| Colmena or flake in deployed mode | Current system on the configuration's machine | Candidate from the working tree |
+| Colmena in deployed mode | Current system on the node | Candidate from the working tree |
+| Flake in deployed mode | Current system or active Home Manager profile on the configuration's machine | Candidate from the flake reference, defaulting to the current directory |
 | Colmena or flake in revision mode | Same configuration from the Git revision given to `--base` | Candidate from the working tree |
 | Explicit paths | First path on the chosen machine | Second path on that same machine |
 
@@ -19,8 +20,9 @@ example, a Colmena node with `deployment.buildOnTarget` places both on the
 target, while a normal remote flake comparison reads the running system via
 SSH and builds the candidate locally.
 
-Revision mode uses local builds and contacts no fleet machine. When a
-selected configuration exists on only one side, scry records that it is
-missing on the other side instead of comparing two toplevels.
+Revision mode uses local builds and contacts no fleet machine. Selection
+comes from the working tree. A selected configuration missing from the
+base revision is reported as absent at base. Configurations that exist
+only at base are omitted.
 
 See the [source and side placement specification](https://github.com/Zebradil/scry/blob/main/docs/spec.md#42-sources).
