@@ -39,6 +39,7 @@ pub enum Command {
     Paths(PathsArgs),
     /// Print the shell completion registration script
     Completions {
+        /// Shell to generate the completion script for.
         #[arg(value_enum)]
         shell: Shell,
     },
