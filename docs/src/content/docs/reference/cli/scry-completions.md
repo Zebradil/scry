@@ -11,7 +11,7 @@ Print the shell completion registration script
 Usage: scry completions <SHELL>
 
 Arguments:
-  <SHELL>  [possible values: bash, zsh, fish]
+  <SHELL>  Shell to generate the completion script for [possible values: bash, zsh, fish]
 
 Options:
   -h, --help  Print help
