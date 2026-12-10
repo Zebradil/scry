@@ -6,10 +6,18 @@ description: Register completion for a source-built scry binary.
 The Nix package installs completion scripts. If you built scry yourself,
 load the script for your current shell:
 
-| Shell | Command |
-| --- | --- |
-| Bash | `source <(scry completions bash)` |
-| Zsh | `source <(scry completions zsh)` |
+In Bash, run:
+
+```bash
+source <(scry completions bash)
+```
+
+In Zsh, run `autoload -Uz compinit && compinit` if completion is uninitialized,
+then run:
+
+```zsh
+source <(scry completions zsh)
+```
 
 In Fish, run:
 
