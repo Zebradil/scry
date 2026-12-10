@@ -23,8 +23,8 @@ From the checkout, compare the fixture's working tree with its simulated `main` 
 SCRY_FIXTURE=1 ./target/release/scry flake --on 'web-*' --base main --format text
 ```
 
-The report starts with **Shared across configurations**. Look for the OpenSSL upgrade,
-which scry shows once for both `web-a` and `web-b`. The report also shows
+The report starts with **Shared across configurations**, where one entry lists the
+OpenSSL upgrade for both `web-a` and `web-b`. The report also shows
 `web-c` as `not present at base`. Fixture mode runs without building a Nix
 configuration or contacting a machine.
 
