@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.9.2](https://github.com/Zebradil/scry/compare/v0.9.1...v0.9.2) (2026-12-11)
+
+
+### Documentation
+
+* add a first scry review ([#85](https://github.com/Zebradil/scry/issues/85)) ([8378814](https://github.com/Zebradil/scry/commit/83788147bd6ff550f606bf5ea716d8617ce29dac))
+* describe scry completion shell ([#94](https://github.com/Zebradil/scry/issues/94)) ([9bcfc65](https://github.com/Zebradil/scry/commit/9bcfc657c7ed686717bc15685835532205af9058))
+* explain approving a scry rollout ([#89](https://github.com/Zebradil/scry/issues/89)) ([13895a4](https://github.com/Zebradil/scry/commit/13895a4d783b1aa0d68a65bc7999404bd651f384))
+* explain comparing two toplevels ([#88](https://github.com/Zebradil/scry/issues/88)) ([e56e63b](https://github.com/Zebradil/scry/commit/e56e63bd2825ec08f960218c09b831d34f4676e6))
+* explain deployed fleet reviews ([#86](https://github.com/Zebradil/scry/issues/86)) ([43ef678](https://github.com/Zebradil/scry/commit/43ef678309f8885a8b3d7ae9ef407aadd9f69efa))
+* explain loading shell completion ([#90](https://github.com/Zebradil/scry/issues/90)) ([ae6639e](https://github.com/Zebradil/scry/commit/ae6639e82edc04fffbfca980c49cb5181b17d234))
+* explain revision reviews in CI ([#87](https://github.com/Zebradil/scry/issues/87)) ([ff4ebf4](https://github.com/Zebradil/scry/commit/ff4ebf40f4ba4bfd30b0a63d2ee9940c4c0da492))
+* explain scry comparison modes ([#91](https://github.com/Zebradil/scry/issues/91)) ([630dc35](https://github.com/Zebradil/scry/commit/630dc35c4ea6243b000e5ac6a6903be0e4e97739))
+* explain scry report sections ([#92](https://github.com/Zebradil/scry/issues/92)) ([ebb70fa](https://github.com/Zebradil/scry/commit/ebb70fab5da2f2985c5d4aa93ae3c2ce163acf52))
+* qualify scry read-only reviews ([#93](https://github.com/Zebradil/scry/issues/93)) ([78b6d40](https://github.com/Zebradil/scry/commit/78b6d40666933b00e60bc8cb111b7edde3f0bf71))
+* show nix run as the default install tab ([#99](https://github.com/Zebradil/scry/issues/99)) ([e604690](https://github.com/Zebradil/scry/commit/e604690de94ed163385a3ac21f9651057502e8de))
+
 ## [0.9.1](https://github.com/Zebradil/scry/compare/v0.9.0...v0.9.1) (2026-12-04)
 
 
