@@ -11,10 +11,10 @@ analytics:
 theme: default
 
 install:
-  - label: Nix
-    code: nix profile install github:zebradil/scry
   - label: Nix (run)
     code: nix run github:zebradil/scry -- --help
+  - label: Nix (profile)
+    code: nix profile install github:zebradil/scry
 
 features:
   - title: Packages
