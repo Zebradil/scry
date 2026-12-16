@@ -380,6 +380,7 @@ fn hooks(pre: &[&str], post: &[&str]) -> Hooks {
         check: vec![],
         pre: pre.iter().map(|n| hook(n)).collect(),
         post: post.iter().map(|n| hook(n)).collect(),
+        ..Hooks::default()
     }
 }
 
@@ -648,6 +649,89 @@ async fn reboot_waits_down_and_up_and_reconnects() {
         ]
     );
     assert_eq!(outcomes(&summary), [("node-a", Outcome::Verified)]);
+}
+
+/// `preReboot` hooks run after activation, group before host, and only for a host that
+/// reboots; one that fails stops the host before the reboot.
+#[tokio::test(start_paused = true)]
+async fn pre_reboot_hooks_run_after_activation_and_gate_the_reboot() {
+    let policy = |host_hook: &str| Policy {
+        groups: BTreeMap::from([(
+            "nodes".to_owned(),
+            Group {
+                hooks: Hooks {
+                    pre_reboot: vec![hook("recheck")],
+                    ..hooks(&["drain"], &[])
+                },
+                ..group(&["node-a"], 1)
+            },
+        )]),
+        hosts: BTreeMap::from([(
+            "node-a".to_owned(),
+            crate::apply::types::HostPolicy {
+                hooks: Hooks {
+                    pre_reboot: vec![hook(host_hook)],
+                    ..Hooks::default()
+                },
+                ..Default::default()
+            },
+        )]),
+        ..Policy::default()
+    };
+    let pre_reboot = |hook: &str| Step::Hook {
+        phase: Phase::PreReboot,
+        hook: hook.to_owned(),
+    };
+    let apply = |policy: Policy, action| async move {
+        run(
+            vec![("node-a", Target::default())],
+            &policy,
+            &[chosen("node-a", action)],
+            4,
+        )
+        .await
+    };
+
+    let (summary, events) = apply(policy("settle"), Action::Reboot).await;
+    assert_eq!(
+        steps_of(&events, "node-a"),
+        [
+            pre("drain"),
+            Step::SetProfile,
+            Step::Activate(Action::Reboot),
+            pre_reboot("recheck"),
+            pre_reboot("settle"),
+            Step::Reboot,
+            Step::WaitDown,
+            Step::WaitUp,
+            Step::Verify,
+        ]
+    );
+    assert_eq!(outcomes(&summary), [("node-a", Outcome::Verified)]);
+
+    for action in [Action::Switch, Action::Boot] {
+        let (summary, events) = apply(policy("settle"), action).await;
+        assert_eq!(
+            steps_of(&events, "node-a"),
+            [
+                pre("drain"),
+                Step::SetProfile,
+                Step::Activate(action),
+                Step::Verify
+            ]
+        );
+        assert_eq!(outcomes(&summary), [("node-a", Outcome::Verified)]);
+    }
+
+    let (summary, events) = apply(policy("fail-settle"), Action::Reboot).await;
+    assert_eq!(
+        outcomes(&summary),
+        [("node-a", failed("`fail-settle` failed (exit 1): refused"))]
+    );
+    assert_eq!(
+        steps_of(&events, "node-a").last(),
+        Some(&pre_reboot("fail-settle"))
+    );
 }
 
 /// The old master hangs after the reboot, and so does each one started while the host is

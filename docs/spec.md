@@ -1218,16 +1218,16 @@ Schema (every attribute optional; unknown attributes are an error):
 ```nix
 scryRollout.<system> = {
   criticalUnits = [ "<unit>" ];        # added for every host
-  hooks = { pre = [ hook ]; post = [ hook ]; };   # around the whole run; no check
+  hooks = { pre = [ hook ]; post = [ hook ]; };   # around the whole run; no check, no preReboot
   timeouts = { activation = 600; rebootDown = 120; rebootUp = 600; settle = 300; hook = 1800; };
   groups.<group> = {
     members = [ "<configuration>" ];   # in activation order
     concurrency = 1;                   # members activated at once; default 1
     criticalUnits = [ ];
-    hooks = { check = [ ]; pre = [ ]; post = [ ]; };   # run per member
+    hooks = { check = [ ]; pre = [ ]; preReboot = [ ]; post = [ ]; };   # run per member
     timeouts = { };
   };
-  hosts.<configuration> = { criticalUnits = [ ]; hooks = { check; pre; post; }; timeouts = { }; };
+  hosts.<configuration> = { criticalUnits = [ ]; hooks = { check; pre; preReboot; post; }; timeouts = { }; };
   after.<host or group> = [ "<host or group>" ];   # left side starts after the right side ends
 };
 ```
@@ -1242,7 +1242,7 @@ not this one. A failed build is fatal.
 Validation, each a fatal error naming the offender: a group member or `hosts` key that names no
 configuration of the source; a configuration twice in one group or in two groups; a group and a
 configuration with the same name; an `after` name that is neither; a cycle in the start graph;
-`concurrency` below 1; a `check` hook at the run level; a timeout below 1 s; a hook that is not a
+`concurrency` below 1; a `check` or `preReboot` hook at the run level; a timeout below 1 s; a hook that is not a
 string. The **start graph** has
 one node per configuration and an edge for each `after` entry, expanded to every member of a named
 group, and for each pair of consecutive group members (a member starts no earlier than the one
@@ -1251,7 +1251,10 @@ names its hosts. Names refer to configurations of the source, selected or
 not, so `--on` never makes a policy invalid.
 
 Per host, hooks run in the order run level (`pre` only, once), group, host; `post` runs in the
-reverse order: host, group, run level. Timeouts and critical units merge host over group over run
+reverse order: host, group, run level. `preReboot` runs group then host, only for a host that
+reboots, after activation and right before `systemctl reboot` (15.8), so a hook can gate the reboot
+on state that may have changed while the host drained or activated. A failed `preReboot` hook
+leaves the new generation set for the next boot. Timeouts and critical units merge host over group over run
 level over the defaults (12).
 
 ### 15.6 Hooks
@@ -1264,7 +1267,7 @@ under the host's prefix (15.10). Exit 0 means go on; anything else, or its timeo
 |---|---|
 | `SCRY_HOST` | the configuration name |
 | `SCRY_TARGET` | `[user@]host` for the hook's own `ssh`; empty for a configuration without a target |
-| `SCRY_PHASE` | `check`, `pre` or `post` |
+| `SCRY_PHASE` | `check`, `pre`, `preReboot` or `post` |
 | `SCRY_ACTION` | `switch` or `boot` (`reboot` is `boot` plus `SCRY_REBOOT=1`); unset in `check`, where no action is chosen yet |
 | `SCRY_REBOOT` | `1` when the host reboots, else `0`; unset in `check` |
 | `SCRY_TOPLEVEL` | the new toplevel |
@@ -1335,7 +1338,7 @@ Per host, in order (root commands per 15.11):
    (also what an unloaded unit reports) goes on, anything else fails the host with
    `switch-to-configuration <action> failed: Result=<result>`. `activation` bounds this step,
    polling included. Skipped for `reboot pending`.
-4. For `reboot`: `systemctl reboot`; exit 0 and an ssh failure (the connection dropping) both count
+4. For `reboot`: `preReboot` hooks, then `systemctl reboot`; exit 0 and an ssh failure (the connection dropping) both count
    as sent. Then wait for the host to go down: poll every 5 s with `cat
    /proc/sys/kernel/random/boot_id`, each poll bounded by 5 s; a poll that fails, times out or reads
    a boot ID other than prepare's means down (a fast reboot can come back between two polls).

@@ -107,7 +107,7 @@ scry flake ~/src/fleet --apply --on 'web-*'
    prepare's copies has changed.
 3. **Execute**: the TUI closes and a log with a progress bar per host runs on stderr. Each host:
    `pre` hooks, system profile, `switch-to-configuration` through `systemd-run`, a reboot when
-   chosen, verification, `post` hooks. A failure stops the host and every host that waits on it.
+   chosen (after its `preReboot` hooks), verification, `post` hooks. A failure stops the host and every host that waits on it.
    The first Ctrl-C starts no further host; the second stops waiting.
 
 The order comes from the fleet flake's `scryRollout.<system>` output: groups rolled a few hosts

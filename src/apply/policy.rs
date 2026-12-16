@@ -154,7 +154,13 @@ fn hooks(policy: &Policy) -> impl Iterator<Item = &Hook> {
     std::iter::once(&policy.hooks)
         .chain(policy.groups.values().map(|g| &g.hooks))
         .chain(policy.hosts.values().map(|h| &h.hooks))
-        .flat_map(|h| h.check.iter().chain(&h.pre).chain(&h.post))
+        .flat_map(|h| {
+            h.check
+                .iter()
+                .chain(&h.pre)
+                .chain(&h.pre_reboot)
+                .chain(&h.post)
+        })
 }
 
 /// The checks of spec 15.5, each failing with the offender named.
@@ -162,6 +168,9 @@ fn validate(policy: &Policy, names: &[String]) -> Result<()> {
     let configurations: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     if !policy.hooks.check.is_empty() {
         bail!("policy hooks.check: check hooks run per host, not at the run level");
+    }
+    if !policy.hooks.pre_reboot.is_empty() {
+        bail!("policy hooks.preReboot: preReboot hooks run per host, not at the run level");
     }
     timeouts("timeouts", &policy.timeouts)?;
 
@@ -309,13 +318,14 @@ pub fn host_hooks<'a>(policy: &'a Policy, host: &str, phase: Phase) -> Vec<&'a H
     let of = |hooks: &'a Hooks| match phase {
         Phase::Check => &hooks.check,
         Phase::Pre => &hooks.pre,
+        Phase::PreReboot => &hooks.pre_reboot,
         Phase::Post => &hooks.post,
     };
     let group = group_of(policy, host).map(|g| of(&g.hooks));
     let own = policy.hosts.get(host).map(|h| of(&h.hooks));
     let (first, second) = match phase {
         Phase::Post => (own, group),
-        Phase::Check | Phase::Pre => (group, own),
+        Phase::Check | Phase::Pre | Phase::PreReboot => (group, own),
     };
     first.into_iter().chain(second).flatten().collect()
 }
@@ -528,6 +538,10 @@ mod tests {
                 "policy hooks.check: check hooks run per host, not at the run level",
             ),
             (
+                r#"{ "hooks": { "preReboot": [ { "exe": "/x", "installables": [] } ] } }"#,
+                "policy hooks.preReboot: preReboot hooks run per host, not at the run level",
+            ),
+            (
                 r#"{ "timeouts": { "settle": 0 } }"#,
                 "policy timeouts.settle: 0 s is below 1 s",
             ),
@@ -561,6 +575,8 @@ mod tests {
         nodes.hooks.check = vec![hook(&["/nix/store/b.drv^dev", "/nix/store/a.drv^out"])];
         policy.hosts.insert("web-a".into(), Default::default());
         policy.hosts.get_mut("web-a").unwrap().hooks.post = vec![hook(&["/nix/store/c.drv^*"])];
+        policy.hosts.get_mut("web-a").unwrap().hooks.pre_reboot =
+            vec![hook(&["/nix/store/d.drv^out"])];
         let fake = Fake::new().on(
             Machine::Local,
             "nix",
@@ -573,6 +589,7 @@ mod tests {
                 "/nix/store/a.drv^out",
                 "/nix/store/b.drv^dev",
                 "/nix/store/c.drv^*",
+                "/nix/store/d.drv^out",
             ],
             ok(""),
         );
@@ -730,12 +747,12 @@ mod tests {
                 "members": [ "node-a" ],
                 "criticalUnits": [ "k3s.service" ],
                 "timeouts": {{ "hook": 50, "activation": 40 }},
-                "hooks": {{ "pre": [ {group} ], "post": [ {group} ] }}
+                "hooks": {{ "pre": [ {group} ], "preReboot": [ {group} ], "post": [ {group} ] }}
               }} }},
               "hosts": {{ "node-a": {{
                 "criticalUnits": [ "etcd.service" ],
                 "timeouts": {{ "hook": 20 }},
-                "hooks": {{ "pre": [ {host} ], "post": [ {host} ] }}
+                "hooks": {{ "pre": [ {host} ], "preReboot": [ {host} ], "post": [ {host} ] }}
               }} }}
             }}"#,
             run = hook("lock"),
@@ -772,6 +789,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(names(Phase::Pre), ["/hooks/bin/drain", "/hooks/bin/cordon"]);
+        assert_eq!(
+            names(Phase::PreReboot),
+            ["/hooks/bin/drain", "/hooks/bin/cordon"]
+        );
         assert_eq!(
             names(Phase::Post),
             ["/hooks/bin/cordon", "/hooks/bin/drain"]

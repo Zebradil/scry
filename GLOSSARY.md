@@ -88,9 +88,9 @@ Apply mode (spec 15):
   group member order; the scheduler's input, which must have no cycle.
 - **Lane**: a chain of hosts and groups that runs independently of the others; the order preview
   separates lanes with `‖`.
-- **Hook**: an executable from the policy, run on this machine at a host's `check`, `pre` or `post`
-  phase (or around the whole run); a non-zero exit fails the host. Named by its executable's file
-  name.
+- **Hook**: an executable from the policy, run on this machine at a host's `check`, `pre`,
+  `preReboot` or `post` phase (or around the whole run); a non-zero exit fails the host. Named by
+  its executable's file name.
 - **Fact**: a check hook's trimmed stdout, shown with the host's impact.
 - **Plan**: the chosen hosts with their actions and the order the scheduler runs them in; the
   **planned toplevel** is the reviewed new toplevel of a host.

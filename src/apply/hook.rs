@@ -1,5 +1,5 @@
-//! The hook runner (spec 15.6), for prepare's check hooks and the executor's `pre` and `post`
-//! hooks: a hook runs on this machine with stdin closed, its lines streamed, bounded by its
+//! The hook runner (spec 15.6), for prepare's check hooks and the executor's `pre`, `preReboot`
+//! and `post` hooks: a hook runs on this machine with stdin closed, its lines streamed, bounded by its
 //! timeout.
 
 use std::time::Duration;
