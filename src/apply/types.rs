@@ -181,6 +181,8 @@ impl Action {
 pub enum Phase {
     Check,
     Pre,
+    /// After activation, right before the reboot; only for a host that reboots.
+    PreReboot,
     Post,
 }
 
@@ -189,6 +191,7 @@ impl Phase {
         match self {
             Self::Check => "check",
             Self::Pre => "pre",
+            Self::PreReboot => "preReboot",
             Self::Post => "post",
         }
     }
@@ -241,10 +244,11 @@ pub struct HostPolicy {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Hooks {
     pub check: Vec<Hook>,
     pub pre: Vec<Hook>,
+    pub pre_reboot: Vec<Hook>,
     pub post: Vec<Hook>,
 }
 

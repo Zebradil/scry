@@ -1,6 +1,6 @@
 //! Execution (spec 15.8, 15.10): the run-level hooks around the chosen hosts, and each host's
 //! procedure in the order [`Schedule`] gives: `pre` hooks, system profile, activation through
-//! `systemd-run`, reboot and reconnect, verification ([`verify`]), `post` hooks. Ctrl-C stops
+//! `systemd-run`, `preReboot` hooks, reboot and reconnect, verification ([`verify`]), `post` hooks. Ctrl-C stops
 //! starting hosts; a second one stops waiting. Readings of the spec: ADR 0130.
 
 use std::collections::BTreeMap;
@@ -174,7 +174,7 @@ impl Run<'_> {
         let ctx = self.ctx;
         let hooks = match phase {
             Phase::Pre => &ctx.policy.hooks.pre,
-            Phase::Check | Phase::Post => &ctx.policy.hooks.post,
+            Phase::Check | Phase::PreReboot | Phase::Post => &ctx.policy.hooks.post,
         };
         let timeout = seconds(ctx.policy.timeouts.hook.or(Timeouts::DEFAULT.hook));
         for hook in hooks {
@@ -364,6 +364,9 @@ async fn steps(ctx: Ctx<'_>, host: Host<'_>) -> Result<()> {
             })??;
     }
     if host.action == Action::Reboot {
+        for hook in policy::host_hooks(ctx.policy, host.name, Phase::PreReboot) {
+            run_hook(ctx, host, Phase::PreReboot, hook, seconds(timeouts.hook)).await?;
+        }
         reboot(ctx, host, &timeouts).await?;
     }
     ctx.step(host.name, Step::Verify);
