@@ -1124,8 +1124,8 @@ the steps, checked in this order:
 
 Steps for a `done` configuration, in order:
 
-1. **Copy**: `nix copy --substitute-on-destination --to ssh-ng://<target> <toplevel>`, run on this
-   machine. Skipped when the new side is already on its target (`buildOnTarget`,
+1. **Copy**: `nix copy --no-check-sigs --substitute-on-destination --to ssh-ng://<target>
+   <toplevel>`, run on this machine. Skipped when the new side is already on its target (`buildOnTarget`,
    `--build-on-target`, or a configuration without a target). Its `NIX_SSHOPTS` is the
    connection's ssh options (`Exec::ssh_options`: `BatchMode=yes`, the user's `NIX_SSHOPTS`, the
    hive's `sshOptions` and port, scry's sharing options) joined so that Nix splits them back
@@ -1401,7 +1401,8 @@ any host failed, was blocked or interrupted, or a run-level hook failed; 2 for u
   as another user, even for `dry-activate`), `nix-env --set`, `systemd-run`, `systemctl reboot`.
   Verification reads need no root.
 - `nix copy` needs the target user to be trusted by the target's Nix daemon (`trusted-users`), or
-  the paths signed by a key it trusts. scry does not sign.
+  the paths signed by a key it trusts. scry does not sign. It passes `--no-check-sigs`: without it
+  the daemon checks signatures even for a trusted user, and for any other user it ignores the flag.
 - Allowed commands on a target in apply mode, beyond 6.1's list: `id`, `env`, `sudo`, `nix-env`,
   `systemd-run`, `systemctl`, the new toplevel's `switch-to-configuration`, and `nix-daemon
   --stdio` for `nix copy`. Every one goes through the command seam (11).

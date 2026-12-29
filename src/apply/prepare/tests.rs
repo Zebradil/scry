@@ -196,11 +196,15 @@ fn read_failed(program: &str, stderr: &str) -> Output {
     output
 }
 
-/// `nix copy` on this machine, answered only with the connection's options in `NIX_SSHOPTS`.
+/// `nix copy` on this machine, answered only with the connection's options in `NIX_SSHOPTS` and
+/// without the signature check, which refuses locally built paths even for a trusted user.
 fn copy(fake: Fake, output: Output) -> Fake {
     let sshopts = "-o BatchMode=yes -o 'IdentityFile=/k/my key' -p 2222";
     fake.rule(move |m, c| {
-        let copy = *m == Machine::Local && c.program == "nix" && c.args.contains(&"copy".into());
+        let copy = *m == Machine::Local
+            && c.program == "nix"
+            && c.args.contains(&"copy".into())
+            && c.args.contains(&"--no-check-sigs".into());
         (copy && c.env == [("NIX_SSHOPTS".to_owned(), sshopts.to_owned())]).then(|| output.clone())
     })
 }

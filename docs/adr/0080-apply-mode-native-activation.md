@@ -35,7 +35,7 @@ Facts this rests on, checked 2026-12-03 over SSH on five NixOS hosts of the auth
 | Check | Result |
 |---|---|
 | `sudo -n true` as the target user | succeeds on all five |
-| `trusted-users` | `root @wheel`; `nix store info --store ssh-ng://<user>@<host>` from the deployer prints `Trusted: 1`, so `nix copy` needs no signatures |
+| `trusted-users` | `root @wheel`; `nix store info --store ssh-ng://<user>@<host>` from the deployer prints `Trusted: 1`, so `nix copy --no-check-sigs` needs no signatures |
 | `switch-to-configuration dry-activate` as the target user | exit 1, `Error: switch-to-configuration must be run as the root user` |
 | the same through `sudo -n` | exit 0; also prints `Not checking switch inhibitors (action = dry-activate)` and activation scripts' own dry-run lines (sops-nix: `sops-install-secrets: Imported … as age key …`) |
 

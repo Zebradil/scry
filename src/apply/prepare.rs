@@ -196,7 +196,8 @@ async fn steps(exec: &dyn Exec, job: &Job<'_>) -> Result<Impact> {
 
 /// `nix copy` on this machine to the target, unless the new side already lives there
 /// (`buildOnTarget`, or a configuration without a target). Its own `ssh` rides the run's
-/// connection through `NIX_SSHOPTS`; no timeout, like a build.
+/// connection through `NIX_SSHOPTS`; no timeout, like a build. The daemon skips the signature
+/// check only when asked to, and only for a trusted user, so the flag gives nobody else more.
 async fn copy(exec: &dyn Exec, job: &Job<'_>, new: &Side) -> Result<()> {
     let Machine::Remote(remote) = job.machine else {
         return Ok(());
@@ -211,6 +212,7 @@ async fn copy(exec: &dyn Exec, job: &Job<'_>, new: &Side) -> Result<()> {
             "--extra-experimental-features",
             "nix-command",
             "copy",
+            "--no-check-sigs",
             "--substitute-on-destination",
             "--to",
             &store_url(&remote.target),
