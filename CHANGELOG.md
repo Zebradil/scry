@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/Zebradil/scry/compare/v0.10.0...v0.10.1) (2026-12-31)
+
+
+### Fixes
+
+* **apply:** copy locally built systems without signatures ([1dddedb](https://github.com/Zebradil/scry/commit/1dddedbb7f96f8891c65f9203069de59ae80850e))
+
 ## [0.10.0](https://github.com/Zebradil/scry/compare/v0.9.1...v0.10.0) (2026-12-16)
 
 
